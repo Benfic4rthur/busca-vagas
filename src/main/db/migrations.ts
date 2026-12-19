@@ -191,4 +191,29 @@ export const MIGRATIONS: Migration[] = [
       CREATE INDEX IF NOT EXISTS idx_logs_created ON activity_logs(created_at DESC);
     `,
   },
+  {
+    version: 2,
+    name: 'application_approval_guards_and_daily_reservations',
+    sql: `
+      ALTER TABLE applications ADD COLUMN approval_token TEXT;
+      ALTER TABLE applications ADD COLUMN approval_profile_hash TEXT;
+      ALTER TABLE applications ADD COLUMN approval_form_hash TEXT;
+      ALTER TABLE applications ADD COLUMN approval_used_at TEXT;
+      ALTER TABLE applications ADD COLUMN submitted_local_date TEXT;
+
+      CREATE TABLE IF NOT EXISTS daily_apply_reservations (
+        id TEXT PRIMARY KEY,
+        local_date TEXT NOT NULL,
+        job_id TEXT NOT NULL,
+        status TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_daily_res_date_status
+        ON daily_apply_reservations(local_date, status);
+      CREATE INDEX IF NOT EXISTS idx_daily_res_job_status
+        ON daily_apply_reservations(job_id, status);
+    `,
+  },
 ];

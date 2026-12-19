@@ -31,8 +31,16 @@ export interface BuscaVagasBridge {
   runSearchNow: () => Promise<{ ok: boolean }>;
   resumeQuotaTasks: () => Promise<{ resumed: number }>;
   analyzeJob: (jobId: string) => Promise<{ ok: boolean }>;
-  prepareApply: (jobId: string) => Promise<{ ok: boolean }>;
-  approveSubmit: (jobId: string) => Promise<{ ok: boolean }>;
+  prepareApply: (jobId: string) => Promise<{ ok: boolean; application?: ApplicationRecord }>;
+  approveSubmit: (
+    jobId: string,
+    approvalToken: string
+  ) => Promise<{ ok: boolean; application?: ApplicationRecord }>;
+  verifySubmission: (
+    applicationId: string,
+    verdict: 'confirmed' | 'not_submitted',
+    note?: string
+  ) => Promise<ApplicationRecord>;
   cancelApplication: (applicationId: string) => Promise<{ ok: boolean }>;
 
   getProfile: () => Promise<ProfessionalProfile>;
@@ -112,7 +120,10 @@ const api: BuscaVagasBridge = {
   resumeQuotaTasks: () => ipcRenderer.invoke(IPC_CHANNELS.AGENT_RESUME_QUOTA_TASKS),
   analyzeJob: (jobId) => ipcRenderer.invoke(IPC_CHANNELS.AGENT_ANALYZE_JOB, jobId),
   prepareApply: (jobId) => ipcRenderer.invoke(IPC_CHANNELS.AGENT_PREPARE_APPLY, jobId),
-  approveSubmit: (jobId) => ipcRenderer.invoke(IPC_CHANNELS.AGENT_APPROVE_SUBMIT, jobId),
+  approveSubmit: (jobId, approvalToken) =>
+    ipcRenderer.invoke(IPC_CHANNELS.AGENT_APPROVE_SUBMIT, { jobId, approvalToken }),
+  verifySubmission: (applicationId, verdict, note) =>
+    ipcRenderer.invoke(IPC_CHANNELS.AGENT_VERIFY_SUBMISSION, { applicationId, verdict, note }),
   cancelApplication: (applicationId) => ipcRenderer.invoke(IPC_CHANNELS.AGENT_CANCEL_APPLICATION, applicationId),
 
   getProfile: () => ipcRenderer.invoke(IPC_CHANNELS.PROFILE_GET),

@@ -5,6 +5,7 @@ import type {
   ActivityLogRecord,
   AgentRunState,
   AgentRuntimeStatus,
+  ApplicationRecord,
   PlatformId,
   PurgeResult,
 } from '../../shared/types';
@@ -16,9 +17,13 @@ import { expandSearchTerms } from '../jobs/queryExpander';
 import { CompatibilityAnalyzer } from '../matching/compatibilityAnalyzer';
 import { evaluateDeterministicCriteria } from '../matching/deterministicFilter';
 import { ProfileService } from '../profile/profileService';
+import { computeProfileApprovalHash } from '../apply/approvalGuard';
 import { ApplicationContentGenerator } from '../apply/contentGenerator';
-import { PlaywrightApplicationAgent } from '../apply/playwrightAgent';
-import { PersistentTaskQueue } from './taskQueue';
+import {
+  PlaywrightApplicationAgent,
+  type ApplyExecutionResult,
+} from '../apply/playwrightAgent';
+import { DailyApplicationLimitError, PersistentTaskQueue } from './taskQueue';
 
 export interface NotificationEvent {
   title: string;
@@ -85,13 +90,38 @@ export class JobAgentOrchestrator extends EventEmitter {
     this.taskQueue.registerHandler('prepare_application', async (task) => {
       const jobId = String(task.payload.jobId ?? '');
       if (!jobId) return;
-      await this.prepareOrSubmitApplication(jobId, false);
+      if (this.repos.getSettings().operationMode === 'manual') {
+        this.log(
+          'decision',
+          'apply',
+          'Preparação automática ignorada: o aplicativo está no modo Manual.'
+        );
+        return;
+      }
+      await this.prepareApplication(jobId);
     });
 
     this.taskQueue.registerHandler('submit_application', async (task) => {
       const jobId = String(task.payload.jobId ?? '');
+      const approvalToken = String(task.payload.approvalToken ?? '');
+      if (!jobId || !approvalToken) {
+        throw new Error('Tarefa de envio aprovado inválida: jobId ou approvalToken ausente.');
+      }
+      await this.approveAndSubmitApplication(jobId, approvalToken);
+    });
+
+    this.taskQueue.registerHandler('autonomous_apply', async (task) => {
+      const jobId = String(task.payload.jobId ?? '');
       if (!jobId) return;
-      await this.prepareOrSubmitApplication(jobId, true);
+      if (this.repos.getSettings().operationMode === 'manual') {
+        this.log(
+          'decision',
+          'apply',
+          'Candidatura autônoma ignorada: o aplicativo foi alterado para o modo Manual.'
+        );
+        return;
+      }
+      await this.executeAutonomousApplication(jobId);
     });
   }
 
@@ -108,6 +138,7 @@ export class JobAgentOrchestrator extends EventEmitter {
       pendingTasks: q.pendingCount,
       runningTasks: q.runningCount,
       pausedQuotaTasks: q.pausedQuotaCount,
+      deferredDailyLimitTasks: q.deferredDailyLimitCount,
       nextQuotaResumeAt: q.nextQuotaResumeAt,
       todayApplications: this.repos.countTodayApplications(),
       todayAnalyzed: this.todayAnalyzed,
@@ -436,9 +467,16 @@ export class JobAgentOrchestrator extends EventEmitter {
     );
 
     if (meetsMinScore && settings.operationMode !== 'manual') {
-      const todayApps = this.repos.countTodayApplications();
-      if (todayApps < settings.maxApplicationsPerDay) {
-        this.repos.updateJobStatus(job.id, 'queued_apply');
+      const platformMeta = this.repos.getPlatform(job.platform);
+      const canRunAutonomous =
+        settings.operationMode === 'autonomous' &&
+        Boolean(platformMeta?.config.allowAutonomous) &&
+        platformMeta?.config.capabilityStatus === 'active';
+
+      this.repos.updateJobStatus(job.id, 'queued_apply');
+      if (canRunAutonomous) {
+        this.taskQueue.enqueue('autonomous_apply', { jobId: job.id });
+      } else {
         this.taskQueue.enqueue('prepare_application', { jobId: job.id });
       }
     }
@@ -449,55 +487,301 @@ export class JobAgentOrchestrator extends EventEmitter {
     this.emitDataUpdated();
   }
 
-  async prepareOrSubmitApplication(jobId: string, submitApproved: boolean): Promise<void> {
+  private notifyApplicationResult(jobTitle: string, company: string, result: ApplyExecutionResult): void {
+    if (result.application.status === 'submission_pending_verification') {
+      this.emitNotification(
+        'Busca Vagas — Verificação manual necessária',
+        `Envio acionado para ${jobTitle} (${company}) sem confirmação conclusiva. Verifique antes de tentar novamente.`
+      );
+    } else if (result.needsIntervention) {
+      this.emitNotification(
+        'Busca Vagas — Intervenção necessária',
+        `${result.interventionTitle ?? 'Ação humana necessária'} em ${jobTitle} (${company}).`
+      );
+    } else if (result.application.status === 'awaiting_approval') {
+      this.emitNotification(
+        'Busca Vagas — Pronta para aprovação',
+        `Candidatura para ${jobTitle} (${company}) preenchida e aguardando sua confirmação.`
+      );
+    } else if (result.application.status === 'confirmed') {
+      this.emitNotification(
+        'Busca Vagas — Candidatura confirmada',
+        `Sua candidatura para ${jobTitle} na ${company} foi confirmada pela plataforma.`
+      );
+    }
+  }
+
+  /**
+   * Explicitly prepares an application form without EVER submitting it
+   * (even when operationMode === 'autonomous'). Forbidden in 'manual' mode.
+   */
+  async prepareApplication(
+    jobId: string,
+    options?: { headless?: boolean }
+  ): Promise<ApplyExecutionResult> {
     const job = this.repos.getJobById(jobId);
     if (!job) throw new Error('Vaga não encontrada.');
     const profile = this.repos.getProfile();
     const settings = this.repos.getSettings();
 
-    if (this.repos.countTodayApplications() >= settings.maxApplicationsPerDay) {
-      this.log(
-        'warn',
-        'apply',
-        `Limite diário de candidaturas (${settings.maxApplicationsPerDay}) atingido. Execução adiada.`,
-        job.platform
+    if (settings.operationMode === 'manual') {
+      throw new Error(
+        'Preenchimento automatizado bloqueado no modo Manual. Altere para Assistido ou Autônomo ou candidate-se manualmente pela URL da vaga.'
       );
-      return;
     }
 
     this.currentPlatform = job.platform;
-    this.currentAction = submitApproved
-      ? `Enviando candidatura aprovada: ${job.title}`
-      : `Preparando candidatura: ${job.title}`;
+    this.currentAction = `Preparando candidatura: ${job.title}`;
     this.emitStatus();
 
-    const result = await this.playwrightAgent.runApplication({
-      job,
-      profile,
-      mode: settings.operationMode,
-      submitApproved,
-    });
+    try {
+      const result = await this.playwrightAgent.runApplication({
+        job,
+        profile,
+        mode: settings.operationMode,
+        intent: 'prepare',
+        headless: options?.headless,
+      });
+      this.notifyApplicationResult(job.title, job.company, result);
+      return result;
+    } finally {
+      this.currentPlatform = null;
+      this.currentAction = 'Aguardando próxima tarefa';
+      this.emitStatus();
+      this.emitDataUpdated();
+    }
+  }
 
-    if (result.needsIntervention) {
-      this.emitNotification(
-        'Busca Vagas — Intervenção necessária',
-        `${result.interventionTitle ?? 'Ação humana necessária'} em ${job.title} (${job.company}).`
-      );
-    } else if (result.application.status === 'awaiting_approval') {
-      this.emitNotification(
-        'Busca Vagas — Pronta para aprovação',
-        `Candidatura para ${job.title} (${job.company}) preenchida e aguardando sua confirmação.`
-      );
-    } else if (result.application.status === 'confirmed') {
-      this.emitNotification(
-        'Busca Vagas — Candidatura confirmada',
-        `Sua candidatura para ${job.title} na ${job.company} foi confirmada pela plataforma.`
+  /**
+   * Validates main-process authorization, single-use approval token, profile/form integrity,
+   * operational mode, and atomic daily capacity before submitting an approved application.
+   */
+  async approveAndSubmitApplication(
+    jobId: string,
+    approvalToken: string,
+    options?: { headless?: boolean }
+  ): Promise<ApplyExecutionResult> {
+    const job = this.repos.getJobById(jobId);
+    if (!job) throw new Error('Vaga não encontrada.');
+    const profile = this.repos.getProfile();
+    const settings = this.repos.getSettings();
+
+    if (settings.operationMode === 'manual') {
+      throw new Error(
+        'Envio automatizado bloqueado no modo Manual. Altere para o modo Assistido ou Autônomo para autorizar o envio.'
       );
     }
 
-    this.currentPlatform = null;
-    this.currentAction = 'Aguardando próxima tarefa';
+    const existing = this.repos.getApplicationByJobId(jobId);
+    if (!existing) {
+      throw new Error('Nenhuma candidatura preparada foi encontrada para esta vaga.');
+    }
+    if (existing.status === 'confirmed') {
+      throw new Error('Esta candidatura já foi confirmada anteriormente.');
+    }
+    if (existing.status === 'submission_pending_verification') {
+      throw new Error(
+        'Envio anterior está pendente de verificação humana. Confirme o status antes de qualquer nova ação.'
+      );
+    }
+    if (existing.status !== 'awaiting_approval') {
+      throw new Error(
+        `Aprovação rejeitada: a candidatura não está em estado awaiting_approval (status atual: ${existing.status}).`
+      );
+    }
+    if (!existing.approvalToken || existing.approvalToken !== approvalToken || existing.approvalUsedAt) {
+      throw new Error(
+        'Autorização de envio inválida, expirada ou já utilizada. Prepare a candidatura novamente.'
+      );
+    }
+
+    const currentProfileHash = computeProfileApprovalHash(profile);
+    if (!existing.approvalProfileHash || existing.approvalProfileHash !== currentProfileHash) {
+      const msg =
+        'Aprovação invalidada: o perfil profissional foi alterado após a preparação. Prepare a candidatura novamente para revisar.';
+      this.repos.invalidateApplicationApproval(existing.id, msg);
+      this.emitDataUpdated();
+      throw new Error(msg);
+    }
+
+    // Reserve daily capacity atomically BEFORE consuming approval token so hitting the daily limit
+    // preserves the approval cleanly (or defers cleanly in the queue).
+    const reservation = this.repos.tryReserveDailyApplicationSlot(
+      job.id,
+      settings.maxApplicationsPerDay
+    );
+    if (!reservation.reserved || !reservation.reservationId) {
+      if (reservation.alreadyInFlight) {
+        throw new Error('Já existe um envio em andamento para esta vaga.');
+      }
+      const limitMsg = `Limite diário de candidaturas (${settings.maxApplicationsPerDay}) atingido para hoje. Próxima janela disponível em ${reservation.nextAvailableAt}.`;
+      this.log('warn', 'apply', limitMsg, job.platform);
+      throw new DailyApplicationLimitError(limitMsg, reservation.nextAvailableAt);
+    }
+
+    const consumed = this.repos.consumeApplicationApproval({
+      jobId: job.id,
+      approvalToken,
+      expectedProfileHash: currentProfileHash,
+    });
+    if (!consumed.ok) {
+      this.repos.finalizeDailyApplicationSlot(reservation.reservationId, 'released');
+      this.emitDataUpdated();
+      throw new Error(consumed.reason);
+    }
+
+    this.currentPlatform = job.platform;
+    this.currentAction = `Enviando candidatura aprovada: ${job.title}`;
+    this.emitStatus();
+
+    let slotFinalized = false;
+    try {
+      const result = await this.playwrightAgent.runApplication({
+        job,
+        profile,
+        mode: settings.operationMode,
+        intent: 'submit_approved',
+        expectedProfileHash: consumed.expectedProfileHash,
+        expectedFormHash: consumed.expectedFormHash,
+        headless: options?.headless,
+      });
+      this.repos.finalizeDailyApplicationSlot(
+        reservation.reservationId,
+        result.submitClicked ? 'consumed' : 'released'
+      );
+      slotFinalized = true;
+      this.notifyApplicationResult(job.title, job.company, result);
+      return result;
+    } finally {
+      if (!slotFinalized) {
+        this.repos.finalizeDailyApplicationSlot(reservation.reservationId, 'released');
+      }
+      this.currentPlatform = null;
+      this.currentAction = 'Aguardando próxima tarefa';
+      this.emitStatus();
+      this.emitDataUpdated();
+    }
+  }
+
+  /**
+   * Executes an autonomous application flow.
+   * Respects mode changes (blocks manual, downgrades assisted or restricted platforms to prepare),
+   * blocks uncertain/duplicate jobs, and atomically reserves daily capacity (deferring cleanly on limit).
+   */
+  async executeAutonomousApplication(
+    jobId: string,
+    options?: { headless?: boolean }
+  ): Promise<ApplyExecutionResult> {
+    const job = this.repos.getJobById(jobId);
+    if (!job) throw new Error('Vaga não encontrada.');
+    const profile = this.repos.getProfile();
+    const settings = this.repos.getSettings();
+
+    if (settings.operationMode === 'manual') {
+      throw new Error(
+        'Execução autônoma bloqueada no modo Manual.'
+      );
+    }
+
+    const platformMeta = this.repos.getPlatform(job.platform);
+    const canSubmitAutonomously =
+      settings.operationMode === 'autonomous' &&
+      Boolean(platformMeta?.config.allowAutonomous) &&
+      platformMeta?.config.capabilityStatus === 'active';
+
+    if (!canSubmitAutonomously) {
+      this.log(
+        'decision',
+        'apply',
+        `Modo ou plataforma não autorizam envio autônomo para "${job.title}". Convertido para preparação assistida (aguardará aprovação).`,
+        job.platform
+      );
+      return this.prepareApplication(jobId, options);
+    }
+
+    // Check confirmed / pending verification before reserving daily slot
+    const existing = this.repos.getApplicationByJobId(job.id);
+    if (
+      existing &&
+      (existing.status === 'confirmed' || existing.status === 'submission_pending_verification')
+    ) {
+      return this.playwrightAgent.runApplication({
+        job,
+        profile,
+        mode: settings.operationMode,
+        intent: 'autonomous_apply',
+        headless: options?.headless,
+      });
+    }
+
+    const reservation = this.repos.tryReserveDailyApplicationSlot(
+      job.id,
+      settings.maxApplicationsPerDay
+    );
+    if (!reservation.reserved || !reservation.reservationId) {
+      if (reservation.alreadyInFlight) {
+        throw new Error('Já existe um envio em andamento para esta vaga.');
+      }
+      const limitMsg = `Limite diário de candidaturas (${settings.maxApplicationsPerDay}) atingido para hoje. Execução autônoma adiada para ${reservation.nextAvailableAt}.`;
+      this.log('warn', 'apply', limitMsg, job.platform);
+      throw new DailyApplicationLimitError(limitMsg, reservation.nextAvailableAt);
+    }
+
+    this.currentPlatform = job.platform;
+    this.currentAction = `Executando candidatura autônoma: ${job.title}`;
+    this.emitStatus();
+
+    let slotFinalized = false;
+    try {
+      const result = await this.playwrightAgent.runApplication({
+        job,
+        profile,
+        mode: settings.operationMode,
+        intent: 'autonomous_apply',
+        headless: options?.headless,
+      });
+      this.repos.finalizeDailyApplicationSlot(
+        reservation.reservationId,
+        result.submitClicked ? 'consumed' : 'released'
+      );
+      slotFinalized = true;
+      this.notifyApplicationResult(job.title, job.company, result);
+      return result;
+    } finally {
+      if (!slotFinalized) {
+        this.repos.finalizeDailyApplicationSlot(reservation.reservationId, 'released');
+      }
+      this.currentPlatform = null;
+      this.currentAction = 'Aguardando próxima tarefa';
+      this.emitStatus();
+      this.emitDataUpdated();
+    }
+  }
+
+  /**
+   * Explicitly records a human verification verdict for an inconclusive submission.
+   */
+  verifySubmission(
+    applicationId: string,
+    verdict: 'confirmed' | 'not_submitted',
+    note?: string
+  ): ApplicationRecord {
+    const updated = this.repos.resolveSubmissionVerification(applicationId, verdict, note);
+    if (!updated) {
+      throw new Error(
+        'Candidatura não encontrada ou não está aguardando verificação manual de envio.'
+      );
+    }
+    this.log(
+      'decision',
+      'apply',
+      verdict === 'confirmed'
+        ? `Verificação humana confirmou a candidatura "${updated.jobTitle}" @ ${updated.company}.`
+        : `Verificação humana marcou "${updated.jobTitle}" @ ${updated.company} como não registrada (reenvio manual liberado).`,
+      updated.platform
+    );
     this.emitStatus();
     this.emitDataUpdated();
+    return updated;
   }
 }

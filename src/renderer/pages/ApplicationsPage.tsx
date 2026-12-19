@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { CheckCircle2, ExternalLink, Send, X } from 'lucide-react';
-import type { ApplicationRecord, ApplicationStatus } from '../../shared/types';
+import { AlertTriangle, CheckCircle2, ExternalLink, Send, X } from 'lucide-react';
+import type { ApplicationRecord, ApplicationStatus, OperationMode } from '../../shared/types';
 import { getApi } from '../lib/api';
 
 const APP_STATUS_LABELS: Record<ApplicationStatus, string> = {
@@ -8,6 +8,7 @@ const APP_STATUS_LABELS: Record<ApplicationStatus, string> = {
   awaiting_approval: 'Aguardando aprovação',
   awaiting_intervention: 'Aguardando intervenção',
   submitting: 'Enviando',
+  submission_pending_verification: 'Verificação pendente',
   confirmed: 'Confirmada',
   failed: 'Falhou',
   cancelled: 'Cancelada',
@@ -15,11 +16,17 @@ const APP_STATUS_LABELS: Record<ApplicationStatus, string> = {
 
 export const ApplicationsPage: React.FC<{ refreshTick: number }> = ({ refreshTick }) => {
   const [apps, setApps] = useState<ApplicationRecord[]>([]);
+  const [operationMode, setOperationMode] = useState<OperationMode>('assisted');
   const [busyId, setBusyId] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
 
   const load = useCallback(async () => {
-    setApps(await getApi().listApplications());
+    const [list, cfg] = await Promise.all([
+      getApi().listApplications(),
+      getApi().getSettings(),
+    ]);
+    setApps(list);
+    setOperationMode(cfg.operationMode);
   }, []);
 
   useEffect(() => {
@@ -27,10 +34,14 @@ export const ApplicationsPage: React.FC<{ refreshTick: number }> = ({ refreshTic
   }, [load, refreshTick]);
 
   const handleApprove = async (app: ApplicationRecord) => {
+    if (!app.approvalToken) {
+      setMessage('Aprovação expirada ou ausente. Prepare a candidatura novamente.');
+      return;
+    }
     setBusyId(app.id);
     setMessage(null);
     try {
-      await getApi().approveSubmit(app.jobId);
+      await getApi().approveSubmit(app.jobId, app.approvalToken);
       await load();
       setMessage(`Envio processado para "${app.jobTitle}". Verifique o status e as evidências.`);
     } catch (err) {
@@ -40,9 +51,32 @@ export const ApplicationsPage: React.FC<{ refreshTick: number }> = ({ refreshTic
     }
   };
 
+  const handleVerify = async (app: ApplicationRecord, verdict: 'confirmed' | 'not_submitted') => {
+    setBusyId(app.id);
+    setMessage(null);
+    try {
+      await getApi().verifySubmission(app.id, verdict);
+      await load();
+      setMessage(
+        verdict === 'confirmed'
+          ? `Candidatura para "${app.jobTitle}" marcada como confirmada.`
+          : `Candidatura para "${app.jobTitle}" marcada como não registrada. Você já pode preparar novamente se desejar.`
+      );
+    } catch (err) {
+      setMessage(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
   const handleCancel = async (appId: string) => {
-    await getApi().cancelApplication(appId);
-    await load();
+    setMessage(null);
+    try {
+      await getApi().cancelApplication(appId);
+      await load();
+    } catch (err) {
+      setMessage(err instanceof Error ? err.message : String(err));
+    }
   };
 
   return (
@@ -81,7 +115,9 @@ export const ApplicationsPage: React.FC<{ refreshTick: number }> = ({ refreshTic
                   className={`tag ${
                     app.status === 'confirmed'
                       ? 'tag-success'
-                      : app.status === 'awaiting_approval' || app.status === 'awaiting_intervention'
+                      : app.status === 'awaiting_approval' ||
+                          app.status === 'awaiting_intervention' ||
+                          app.status === 'submission_pending_verification'
                         ? 'tag-warning'
                         : app.status === 'failed'
                           ? 'tag-danger'
@@ -97,13 +133,17 @@ export const ApplicationsPage: React.FC<{ refreshTick: number }> = ({ refreshTic
               {app.status === 'awaiting_approval' && (
                 <div className="alert alert-warning space-between">
                   <span>
-                    Formulário preenchido com {Object.keys(app.filledFields).length} campo(s). Revise
-                    os dados abaixo e aprove para enviar à plataforma.
+                    Formulário preenchido com {Object.keys(app.filledFields).length} campo(s).{' '}
+                    {operationMode === 'manual'
+                      ? 'Envio automatizado desabilitado no modo Manual.'
+                      : 'Revise os dados abaixo e aprove para enviar à plataforma.'}
                   </span>
                   <div className="row">
                     <button
                       className="btn btn-success btn-sm"
-                      disabled={busyId === app.id}
+                      disabled={
+                        busyId === app.id || !app.approvalToken || operationMode === 'manual'
+                      }
                       onClick={() => void handleApprove(app)}
                     >
                       <Send size={14} /> Aprovar e Enviar
@@ -114,6 +154,32 @@ export const ApplicationsPage: React.FC<{ refreshTick: number }> = ({ refreshTic
                       onClick={() => void handleCancel(app.id)}
                     >
                       <X size={14} /> Cancelar
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {app.status === 'submission_pending_verification' && (
+                <div className="alert alert-warning space-between">
+                  <span>
+                    <AlertTriangle size={14} style={{ verticalAlign: 'middle', marginRight: 6 }} />
+                    Envio clicado sem confirmação conclusiva. Novas tentativas automáticas estão
+                    bloqueadas até sua verificação na plataforma ou e-mail.
+                  </span>
+                  <div className="row">
+                    <button
+                      className="btn btn-success btn-sm"
+                      disabled={busyId === app.id}
+                      onClick={() => void handleVerify(app, 'confirmed')}
+                    >
+                      <CheckCircle2 size={14} /> Confirmar recebimento
+                    </button>
+                    <button
+                      className="btn btn-sm"
+                      disabled={busyId === app.id}
+                      onClick={() => void handleVerify(app, 'not_submitted')}
+                    >
+                      <X size={14} /> Marcar não enviada
                     </button>
                   </div>
                 </div>

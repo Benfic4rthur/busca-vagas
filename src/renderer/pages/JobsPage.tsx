@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { ExternalLink, PlayCircle, Sparkles, XCircle } from 'lucide-react';
-import type { JobRecord, JobStatus } from '../../shared/types';
+import type { JobRecord, JobStatus, OperationMode } from '../../shared/types';
 import { getApi } from '../lib/api';
 
 const STATUS_LABELS: Record<JobStatus, string> = {
@@ -11,6 +11,7 @@ const STATUS_LABELS: Record<JobStatus, string> = {
   applying: 'Preenchendo',
   awaiting_approval: 'Aguard. aprovação',
   awaiting_intervention: 'Intervenção',
+  submission_pending_verification: 'Verificação pendente',
   applied: 'Candidatada',
   discarded: 'Descartada',
   expired: 'Expirada',
@@ -19,6 +20,7 @@ const STATUS_LABELS: Record<JobStatus, string> = {
 
 export const JobsPage: React.FC<{ refreshTick: number }> = ({ refreshTick }) => {
   const [jobs, setJobs] = useState<JobRecord[]>([]);
+  const [operationMode, setOperationMode] = useState<OperationMode>('assisted');
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('all');
@@ -27,13 +29,17 @@ export const JobsPage: React.FC<{ refreshTick: number }> = ({ refreshTick }) => 
   const [feedback, setFeedback] = useState<string | null>(null);
 
   const loadJobs = useCallback(async () => {
-    const list = await getApi().listJobs({
-      status: statusFilter,
-      platform: platformFilter,
-      search,
-      limit: 300,
-    });
+    const [list, cfg] = await Promise.all([
+      getApi().listJobs({
+        status: statusFilter,
+        platform: platformFilter,
+        search,
+        limit: 300,
+      }),
+      getApi().getSettings(),
+    ]);
     setJobs(list);
+    setOperationMode(cfg.operationMode);
     if (!selectedId && list.length > 0) setSelectedId(list[0].id);
   }, [platformFilter, search, selectedId, statusFilter]);
 
@@ -105,6 +111,7 @@ export const JobsPage: React.FC<{ refreshTick: number }> = ({ refreshTick }) => 
           <option value="new">Novas</option>
           <option value="analyzed">Analisadas</option>
           <option value="awaiting_approval">Aguardando aprovação</option>
+          <option value="submission_pending_verification">Verificação pendente</option>
           <option value="applied">Candidatadas</option>
           <option value="filtered_out">Filtradas por critério</option>
           <option value="discarded">Descartadas</option>
@@ -217,7 +224,19 @@ export const JobsPage: React.FC<{ refreshTick: number }> = ({ refreshTick }) => 
                 </button>
                 <button
                   className="btn btn-success btn-sm"
-                  disabled={busyId === selected.id || selected.status === 'applied'}
+                  disabled={
+                    busyId === selected.id ||
+                    operationMode === 'manual' ||
+                    selected.status === 'applied' ||
+                    selected.status === 'submission_pending_verification'
+                  }
+                  title={
+                    operationMode === 'manual'
+                      ? 'Preenchimento automatizado desabilitado no modo Manual'
+                      : selected.status === 'submission_pending_verification'
+                        ? 'Envio anterior aguarda verificação humana em Candidaturas'
+                        : 'Preenche o formulário sem enviar automaticamente'
+                  }
                   onClick={() => void handlePrepare(selected.id)}
                 >
                   <PlayCircle size={14} /> Preparar candidatura

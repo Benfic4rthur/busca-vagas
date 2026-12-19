@@ -1,8 +1,11 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { chromium, type BrowserContext, type Page } from 'playwright-core';
+import { getLocalDateKey } from '../../shared/date';
 import type {
   ApplicationEvidence,
+  ApplicationExecutionIntent,
   ApplicationRecord,
   InterventionReason,
   JobRecord,
@@ -13,6 +16,7 @@ import type {
 import { isSafeHttpUrl } from '../../shared/security';
 import type { AppRepositories } from '../db/repositories';
 import { isManagedResumePath } from '../security/pathGuard';
+import { computeFormApprovalHash, computeProfileApprovalHash } from './approvalGuard';
 import { ApplicationContentGenerator } from './contentGenerator';
 import {
   detectBlockingIntervention,
@@ -25,6 +29,7 @@ export interface ApplyExecutionResult {
   application: ApplicationRecord;
   needsIntervention: boolean;
   interventionTitle?: string;
+  submitClicked: boolean;
 }
 
 const AFFIRMATIVE_REGEX = /^(sim|s|yes|y|true|1|aceito|concordo|autorizo|confirmo|marcar|ok)$/i;
@@ -131,15 +136,27 @@ export class PlaywrightApplicationAgent {
   }
 
   /**
-   * Executes preparation (and submission if approved or authorized autonomous mode).
+   * Executes an application action with explicit intent separation:
+   * - 'prepare': fills form and ALWAYS stops at awaiting_approval (NEVER submits, even in autonomous mode)
+   * - 'submit_approved': submits a previously approved snapshot after validating profile/form integrity
+   * - 'autonomous_apply': submits only when mode === 'autonomous' and platform permits autonomy
+   * Automated filling/submission is strictly forbidden in 'manual' mode.
    */
   async runApplication(params: {
     job: JobRecord;
     profile: ProfessionalProfile;
     mode: OperationMode;
-    submitApproved: boolean;
+    intent: ApplicationExecutionIntent;
+    expectedProfileHash?: string | null;
+    expectedFormHash?: string | null;
     headless?: boolean;
   }): Promise<ApplyExecutionResult> {
+    if (params.mode === 'manual') {
+      throw new Error(
+        'Preenchimento e envio automatizados estão bloqueados no modo Manual. Altere para Assistido ou Autônomo para usar o agente.'
+      );
+    }
+
     return this.withPlatformLock(params.job.platform, () =>
       this.runApplicationSerialized(params)
     );
@@ -149,12 +166,20 @@ export class PlaywrightApplicationAgent {
     job: JobRecord;
     profile: ProfessionalProfile;
     mode: OperationMode;
-    submitApproved: boolean;
+    intent: ApplicationExecutionIntent;
+    expectedProfileHash?: string | null;
+    expectedFormHash?: string | null;
     headless?: boolean;
   }): Promise<ApplyExecutionResult> {
-    const { job, profile, mode, submitApproved } = params;
+    const { job, profile, mode, intent } = params;
 
-    // Duplicate application protection
+    if (mode === 'manual') {
+      throw new Error(
+        'Preenchimento e envio automatizados estão bloqueados no modo Manual.'
+      );
+    }
+
+    // Duplicate & inconclusive-submission protection
     const existing = this.repos.getApplicationByJobId(job.id);
     if (existing?.status === 'confirmed') {
       this.repos.addLog(
@@ -163,7 +188,41 @@ export class PlaywrightApplicationAgent {
         `Candidatura duplicada evitada para "${job.title}" @ ${job.company}.`,
         { platform: job.platform }
       );
-      return { application: existing, needsIntervention: false };
+      return { application: existing, needsIntervention: false, submitClicked: false };
+    }
+
+    if (existing?.status === 'submission_pending_verification') {
+      this.repos.createIntervention({
+        jobId: job.id,
+        applicationId: existing.id,
+        platform: job.platform,
+        reason: 'submission_verification',
+        title: 'Verificação manual de envio pendente',
+        question: `O botão de envio já foi acionado anteriormente para "${job.title}" @ ${job.company}, mas a confirmação não foi conclusiva. Verifique na plataforma antes de autorizar nova tentativa.`,
+        pageUrl: existing.evidence?.finalUrl ?? (job.applyUrl || job.url),
+      });
+      this.repos.addLog(
+        'warn',
+        'apply',
+        `Nova tentativa automática bloqueada para "${job.title}" @ ${job.company}: envio anterior aguarda verificação humana.`,
+        { platform: job.platform }
+      );
+      return {
+        application: existing,
+        needsIntervention: true,
+        interventionTitle: 'Verificação manual de envio pendente',
+        submitClicked: false,
+      };
+    }
+
+    if (existing?.status === 'submitting' && intent !== 'submit_approved') {
+      this.repos.addLog(
+        'warn',
+        'apply',
+        `Candidatura concorrente bloqueada para "${job.title}": já existe um envio em andamento.`,
+        { platform: job.platform }
+      );
+      return { application: existing, needsIntervention: false, submitClicked: false };
     }
 
     const targetUrl = job.applyUrl || job.url;
@@ -173,11 +232,38 @@ export class PlaywrightApplicationAgent {
 
     const settings = this.repos.getSettings();
     const platformMeta = this.repos.getPlatform(job.platform);
-    const canAutoSubmit =
-      submitApproved ||
-      (mode === 'autonomous' &&
+
+    // Explicit intent separation:
+    // 'prepare' NEVER submits, even when mode === 'autonomous' and platform allows autonomous.
+    const shouldSubmit =
+      intent === 'submit_approved' ||
+      (intent === 'autonomous_apply' &&
+        mode === 'autonomous' &&
         Boolean(platformMeta?.config.allowAutonomous) &&
         platformMeta?.config.capabilityStatus === 'active');
+
+    const currentProfileHash = computeProfileApprovalHash(profile);
+    if (
+      intent === 'submit_approved' &&
+      params.expectedProfileHash &&
+      params.expectedProfileHash !== currentProfileHash
+    ) {
+      const msg =
+        'Aprovação invalidada: o perfil profissional foi alterado após a preparação. Prepare a candidatura novamente.';
+      const invalidated =
+        (existing
+          ? this.repos.invalidateApplicationApproval(existing.id, msg)
+          : null) ??
+        this.repos.createOrUpdateApplication({
+          job,
+          mode,
+          status: 'cancelled',
+          approvalToken: null,
+          errorMessage: msg,
+        });
+      this.repos.addLog('warn', 'apply', `${msg} (${job.title})`, { platform: job.platform });
+      return { application: invalidated, needsIntervention: false, submitClicked: false };
+    }
 
     // Generate cover letter & tailored resume once
     const coverLetter =
@@ -190,7 +276,7 @@ export class PlaywrightApplicationAgent {
     let appRecord = this.repos.createOrUpdateApplication({
       job,
       mode,
-      status: 'preparing',
+      status: intent === 'submit_approved' ? 'submitting' : 'preparing',
       coverLetter,
       tailoredResumePath,
     });
@@ -199,12 +285,13 @@ export class PlaywrightApplicationAgent {
     const headless = params.headless ?? settings.headlessBrowser;
     const context = await this.launchPersistentContext(job.platform, headless);
     const page = context.pages()[0] || (await context.newPage());
+    let submitClicked = false;
+    const filledFields: Record<string, string> = { ...(existing?.filledFields ?? {}) };
 
     try {
       await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
       await page.waitForTimeout(500);
 
-      const filledFields: Record<string, string> = { ...(existing?.filledFields ?? {}) };
       const visitedSignatures = new Set<string>();
       const maxSteps = 10;
 
@@ -245,7 +332,7 @@ export class PlaywrightApplicationAgent {
                   errorMessage: 'Candidatura cancelada: consentimento legal obrigatório recusado pelo usuário.',
                 });
                 this.repos.updateJobStatus(job.id, 'discarded', 'Consentimento legal recusado pelo usuário.');
-                return { application: appRecord, needsIntervention: false };
+                return { application: appRecord, needsIntervention: false, submitClicked: false };
               }
               if (consentField) {
                 const applied = await this.applyFieldInteraction(
@@ -339,7 +426,7 @@ export class PlaywrightApplicationAgent {
                     errorMessage: 'Consentimento legal obrigatório recusado pelo usuário.',
                   });
                   this.repos.updateJobStatus(job.id, 'discarded', 'Consentimento legal recusado.');
-                  return { application: appRecord, needsIntervention: false };
+                  return { application: appRecord, needsIntervention: false, submitClicked: false };
                 }
                 continue;
               }
@@ -490,14 +577,25 @@ export class PlaywrightApplicationAgent {
           continue;
         }
 
-        // Final submit gate: in Assisted mode (without explicit approval), STOP before submitting!
-        if (!canAutoSubmit) {
+        const currentFormHash = computeFormApprovalHash({
+          url: inspection.url,
+          stepSignature: inspection.stepSignature,
+          fields: inspection.fields,
+          filledFields,
+          coverLetter,
+          tailoredResumePath,
+        });
+
+        // Final submit gate: 'prepare' ALWAYS stops before submitting (even in autonomous mode),
+        // issuing a fresh single-use approval token bound to the current profile and form snapshot.
+        if (!shouldSubmit) {
           const evidence = await this.captureEvidence(
             page,
             job.id,
             null,
             Object.keys(filledFields).length
           );
+          const approvalToken = crypto.randomUUID();
           appRecord = this.repos.createOrUpdateApplication({
             job,
             mode,
@@ -505,6 +603,10 @@ export class PlaywrightApplicationAgent {
             filledFields,
             evidence,
             errorMessage: null,
+            approvalToken,
+            approvalProfileHash: currentProfileHash,
+            approvalFormHash: currentFormHash,
+            approvalUsedAt: null,
           });
           this.repos.updateJobStatus(job.id, 'awaiting_approval');
           this.repos.addLog(
@@ -513,7 +615,36 @@ export class PlaywrightApplicationAgent {
             `Formulário preenchido para "${job.title}" @ ${job.company} (${Object.keys(filledFields).length} campos). Aguardando aprovação do usuário para envio.`,
             { platform: job.platform }
           );
-          return { application: appRecord, needsIntervention: false };
+          return { application: appRecord, needsIntervention: false, submitClicked: false };
+        }
+
+        // For approved submissions, verify the live form has NOT changed materially since preparation
+        if (
+          intent === 'submit_approved' &&
+          params.expectedFormHash &&
+          params.expectedFormHash !== currentFormHash
+        ) {
+          const msg =
+            'Aprovação invalidada: o formulário da vaga sofreu alterações relevantes desde a preparação. Prepare a candidatura novamente para revisar antes de enviar.';
+          const evidence = await this.captureEvidence(
+            page,
+            job.id,
+            null,
+            Object.keys(filledFields).length
+          );
+          appRecord =
+            this.repos.invalidateApplicationApproval(appRecord.id, msg) ??
+            this.repos.createOrUpdateApplication({
+              job,
+              mode,
+              status: 'cancelled',
+              filledFields,
+              evidence,
+              approvalToken: null,
+              errorMessage: msg,
+            });
+          this.repos.addLog('warn', 'apply', `${msg} (${job.title})`, { platform: job.platform });
+          return { application: appRecord, needsIntervention: false, submitClicked: false };
         }
 
         // Approved or authorized Autonomous submission
@@ -536,12 +667,19 @@ export class PlaywrightApplicationAgent {
           filledFields,
         });
 
+        submitClicked = true;
         await page.locator(submitBtn.selector).first().click({ timeout: 15000 });
         await page.waitForLoadState('networkidle', { timeout: 10000 }).catch(() => {});
         await page.waitForTimeout(800);
 
         const postInspection = await inspectApplicationPage(page);
-        if (postInspection.validationErrors.length > 0) {
+        if (
+          postInspection.validationErrors.length > 0 &&
+          postInspection.url === preSubmitState.url &&
+          postInspection.fields.length > 0
+        ) {
+          // Explicit client/server validation rejection on the same form (not registered)
+          submitClicked = false;
           throw new Error(
             `Erros de validação reportados pela plataforma: ${postInspection.validationErrors.join('; ')}`
           );
@@ -552,27 +690,55 @@ export class PlaywrightApplicationAgent {
           postInspection
         );
 
-        // Never consider confirmed without contextual post-submit confirmation evidence
+        // If submit was clicked but confirmation was NOT conclusive, persist as
+        // 'submission_pending_verification' and block automatic re-attempts until human verification!
         if (!verifiedConfirmation) {
+          const nowDate = this.repos.now();
+          const nowIso = nowDate.toISOString();
           const evidence = await this.captureEvidence(
             page,
             job.id,
             null,
             Object.keys(filledFields).length
           );
+          const pendingMsg =
+            'Envio acionado, mas a plataforma não exibiu evidência contextual conclusiva de confirmação pós-envio. Novas tentativas automáticas foram bloqueadas até verificação humana.';
           appRecord = this.repos.createOrUpdateApplication({
             job,
             mode,
-            status: 'failed',
+            status: 'submission_pending_verification',
             filledFields,
             evidence,
-            errorMessage:
-              'Envio clicado, mas a plataforma não exibiu evidência contextual conclusiva de confirmação pós-envio.',
+            errorMessage: pendingMsg,
+            submittedAt: nowIso,
+            submittedLocalDate: getLocalDateKey(nowDate),
           });
-          this.repos.updateJobStatus(job.id, 'failed');
-          return { application: appRecord, needsIntervention: false };
+          this.repos.updateJobStatus(job.id, 'submission_pending_verification');
+          this.repos.createIntervention({
+            jobId: job.id,
+            applicationId: appRecord.id,
+            platform: job.platform,
+            reason: 'submission_verification',
+            title: 'Verificação manual de envio necessária',
+            question: `O botão de envio foi clicado para "${job.title}" @ ${job.company}, mas não foi possível confirmar automaticamente o registro. Verifique na plataforma ou no e-mail se a candidatura foi recebida.`,
+            pageUrl: evidence.finalUrl,
+          });
+          this.repos.addLog(
+            'warn',
+            'apply',
+            `Resultado inconclusivo pós-envio para "${job.title}" @ ${job.company}. Estado alterado para verificação manual pendente (reenvio automático bloqueado).`,
+            { platform: job.platform, details: { finalUrl: evidence.finalUrl } }
+          );
+          return {
+            application: appRecord,
+            needsIntervention: true,
+            interventionTitle: 'Verificação manual de envio necessária',
+            submitClicked: true,
+          };
         }
 
+        const nowDate = this.repos.now();
+        const nowIso = nowDate.toISOString();
         const evidence = await this.captureEvidence(
           page,
           job.id,
@@ -586,7 +752,8 @@ export class PlaywrightApplicationAgent {
           filledFields,
           evidence,
           errorMessage: null,
-          submittedAt: new Date().toISOString(),
+          submittedAt: nowIso,
+          submittedLocalDate: getLocalDateKey(nowDate),
         });
         this.repos.updateJobStatus(job.id, 'applied');
         this.repos.addLog(
@@ -595,17 +762,59 @@ export class PlaywrightApplicationAgent {
           `Candidatura confirmada para "${job.title}" @ ${job.company}. Evidência: "${verifiedConfirmation}".`,
           { platform: job.platform, details: { finalUrl: evidence.finalUrl } }
         );
-        return { application: appRecord, needsIntervention: false };
+        return { application: appRecord, needsIntervention: false, submitClicked: true };
       }
 
       throw new Error('Não foi possível localizar um formulário de candidatura interativo na página.');
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      const evidence = await this.captureEvidence(page, job.id, null, 0).catch(() => null);
+      const evidence = await this.captureEvidence(
+        page,
+        job.id,
+        null,
+        Object.keys(filledFields).length
+      ).catch(() => null);
+
+      // If an error/timeout happened AFTER clicking submit, treat as uncertain rather than failed
+      // so we NEVER blindly re-submit a potentially registered application.
+      if (submitClicked) {
+        const nowDate = this.repos.now();
+        const nowIso = nowDate.toISOString();
+        const uncertainMsg = `Erro após acionar o botão de envio (${msg}). Novas tentativas automáticas foram bloqueadas até verificação humana.`;
+        appRecord = this.repos.createOrUpdateApplication({
+          job,
+          mode,
+          status: 'submission_pending_verification',
+          filledFields,
+          evidence,
+          errorMessage: uncertainMsg,
+          submittedAt: nowIso,
+          submittedLocalDate: getLocalDateKey(nowDate),
+        });
+        this.repos.updateJobStatus(job.id, 'submission_pending_verification');
+        this.repos.createIntervention({
+          jobId: job.id,
+          applicationId: appRecord.id,
+          platform: job.platform,
+          reason: 'submission_verification',
+          title: 'Verificação manual de envio necessária',
+          question: `Ocorreu uma falha após o clique de envio em "${job.title}" @ ${job.company}: ${msg}. Verifique na plataforma se a candidatura foi registrada antes de tentar novamente.`,
+          pageUrl: evidence?.finalUrl ?? targetUrl,
+        });
+        this.repos.addLog('warn', 'apply', uncertainMsg, { platform: job.platform });
+        return {
+          application: appRecord,
+          needsIntervention: true,
+          interventionTitle: 'Verificação manual de envio necessária',
+          submitClicked: true,
+        };
+      }
+
       appRecord = this.repos.createOrUpdateApplication({
         job,
         mode,
         status: 'failed',
+        filledFields,
         evidence,
         errorMessage: msg,
       });
@@ -613,7 +822,7 @@ export class PlaywrightApplicationAgent {
       this.repos.addLog('error', 'apply', `Falha na candidatura "${job.title}": ${msg}`, {
         platform: job.platform,
       });
-      return { application: appRecord, needsIntervention: false };
+      return { application: appRecord, needsIntervention: false, submitClicked: false };
     } finally {
       this.activeContexts.delete(context);
       await context.close().catch(() => {});
@@ -767,6 +976,7 @@ export class PlaywrightApplicationAgent {
       application: updatedApp,
       needsIntervention: true,
       interventionTitle: input.title,
+      submitClicked: false,
     };
   }
 

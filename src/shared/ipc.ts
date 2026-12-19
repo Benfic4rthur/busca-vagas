@@ -11,6 +11,7 @@ export const IPC_CHANNELS = {
   AGENT_ANALYZE_JOB: 'agent:analyze-job',
   AGENT_PREPARE_APPLY: 'agent:prepare-apply',
   AGENT_APPROVE_SUBMIT: 'agent:approve-submit',
+  AGENT_VERIFY_SUBMISSION: 'agent:verify-submission',
   AGENT_CANCEL_APPLICATION: 'agent:cancel-application',
 
   // Profile & Resume & Q&A Memory
@@ -71,6 +72,21 @@ export const AddGroqKeySchema = z.object({
 
 export const IdSchema = z.string().min(1).max(120);
 
+export const ApproveSubmitSchema = z
+  .object({
+    jobId: IdSchema,
+    approvalToken: z.string().min(10).max(120),
+  })
+  .strict();
+
+export const VerifySubmissionSchema = z
+  .object({
+    applicationId: IdSchema,
+    verdict: z.enum(['confirmed', 'not_submitted']),
+    note: z.string().max(1000).optional(),
+  })
+  .strict();
+
 export const ToggleKeySchema = z.object({
   id: IdSchema,
   isActive: z.boolean(),
@@ -96,6 +112,7 @@ export const UpdateJobStatusSchema = z.object({
     'applying',
     'awaiting_approval',
     'awaiting_intervention',
+    'submission_pending_verification',
     'applied',
     'discarded',
     'expired',

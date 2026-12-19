@@ -6,32 +6,38 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { SqliteDatabase } from '../../src/main/db/database';
 import { AppRepositories } from '../../src/main/db/repositories';
 import { GroqManager } from '../../src/main/groq/manager';
-import { ProfileService } from '../../src/main/profile/profileService';
-import { ApplicationContentGenerator } from '../../src/main/apply/contentGenerator';
-import { PlaywrightApplicationAgent } from '../../src/main/apply/playwrightAgent';
+import { JobAgentOrchestrator } from '../../src/main/orchestrator/orchestrator';
 import { SecretStore } from '../../src/main/security/secretStore';
 import type { JobRecord } from '../../src/shared/types';
 
 /**
  * Controlled local E2E test server simulating:
- * 1. /job-landing -> /apply-form -> /confirmed (standard assisted flow + Q&A learning + evidence + duplicate protection)
+ * 1. /job-landing -> /apply-form -> /confirmed (assisted flow + Q&A learning + single-use approval token + evidence + duplicate protection)
  * 2. /captcha-job -> Page with reCAPTCHA widget (must escalate, NEVER bypass)
- * 3. /false-positive-confirmation -> Job description containing "Candidatura enviada com sucesso" before submit & non-submitting button (must NEVER falsely confirm)
- * 4. /multistep-wizard -> Entry input[type="button"], Step 1 with pipeline description mentioning "teste técnico" + required radio + required checkbox + legal consent + button[type="submit"] "Próximo", Step 2 with input[type="submit"] -> /multistep-confirmed
+ * 3. /false-positive-confirmation -> Pre-existing confirmation phrase + non-confirming submit -> MUST become submission_pending_verification & block retries across restart
+ * 4. /multistep-wizard -> Entry input[type="button"], Step 1 with radio/checkbox/legal consent/Próximo, Step 2 -> /multistep-confirmed
+ * 5. /mutable-form -> Form structure mutates between prepare and approve -> MUST invalidate approval and NOT submit
+ * 6. /autonomous-form -> Verifies 'prepare' in autonomous mode NEVER submits, while 'autonomous_apply' does submit
  * Zero external requests, zero unintended real applications.
  */
 describe('E2E Controlled Application Flow (Playwright Real Browser)', () => {
   let server: http.Server;
   let baseUrl: string;
   let tmpDir: string;
+  let dbPath: string;
   let db: SqliteDatabase;
   let repos: AppRepositories;
-  let agent: PlaywrightApplicationAgent;
+  let groq: GroqManager;
+  let orch: JobAgentOrchestrator;
   let submittedPayloadsCount = 0;
   let wizardSubmittedCount = 0;
+  let mutableFormVersion = 1;
+  let mutableSubmittedCount = 0;
+  let autoFormSubmittedCount = 0;
 
   beforeAll(async () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bv-e2e-'));
+    dbPath = path.join(tmpDir, 'e2e.sqlite');
 
     server = http.createServer((req, res) => {
       if (req.url === '/job-landing') {
@@ -142,6 +148,71 @@ describe('E2E Controlled Application Flow (Playwright Real Browser)', () => {
         return;
       }
 
+      if (req.url === '/mutable-form' && req.method === 'GET') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        const extraField =
+          mutableFormVersion > 1
+            ? `<label for="salary_note">Observação salarial opcional</label><input id="salary_note" name="salary_note" type="text" />`
+            : '';
+        res.end(`
+          <!doctype html>
+          <html lang="pt-BR">
+            <body>
+              <h1>Formulário Dinâmico v${mutableFormVersion}</h1>
+              <form method="POST" action="/mutable-confirmed">
+                <label for="mut_name">Nome completo</label>
+                <input id="mut_name" name="full_name" type="text" required />
+                <label for="mut_email">E-mail</label>
+                <input id="mut_email" name="email" type="email" required />
+                ${extraField}
+                <button type="submit">Enviar candidatura</button>
+              </form>
+            </body>
+          </html>
+        `);
+        return;
+      }
+
+      if (req.url === '/mutable-confirmed' && req.method === 'POST') {
+        mutableSubmittedCount++;
+        req.resume();
+        req.on('end', () => {
+          res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+          res.end(`<html><body><div role="status">Candidatura enviada com sucesso!</div></body></html>`);
+        });
+        return;
+      }
+
+      if (req.url === '/autonomous-form' && req.method === 'GET') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(`
+          <!doctype html>
+          <html lang="pt-BR">
+            <body>
+              <h1>Vaga Autônoma Controlada</h1>
+              <form method="POST" action="/autonomous-confirmed">
+                <label for="auto_name">Nome completo</label>
+                <input id="auto_name" name="full_name" type="text" required />
+                <label for="auto_email">E-mail</label>
+                <input id="auto_email" name="email" type="email" required />
+                <button type="submit">Enviar candidatura</button>
+              </form>
+            </body>
+          </html>
+        `);
+        return;
+      }
+
+      if (req.url === '/autonomous-confirmed' && req.method === 'POST') {
+        autoFormSubmittedCount++;
+        req.resume();
+        req.on('end', () => {
+          res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+          res.end(`<html><body><div role="status">Candidatura enviada com sucesso!</div></body></html>`);
+        });
+        return;
+      }
+
       if (req.url === '/multistep-wizard') {
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
         res.end(`
@@ -244,29 +315,32 @@ describe('E2E Controlled Application Flow (Playwright Real Browser)', () => {
       });
     });
 
-    db = new SqliteDatabase(path.join(tmpDir, 'e2e.sqlite'));
+    db = new SqliteDatabase(dbPath);
     await db.open();
     repos = new AppRepositories(db, new SecretStore(tmpDir, false));
-    const groq = new GroqManager(repos);
-    const profileService = new ProfileService(repos, groq, tmpDir);
-    const contentGen = new ApplicationContentGenerator(repos, groq, profileService, tmpDir);
-    agent = new PlaywrightApplicationAgent(repos, contentGen, tmpDir);
+    repos.saveSettings({
+      operationMode: 'assisted',
+      maxApplicationsPerDay: 20,
+      headlessBrowser: true,
+    });
+    groq = new GroqManager(repos);
+    orch = new JobAgentOrchestrator(repos, groq, tmpDir);
   });
 
   afterAll(async () => {
-    await agent.closeAllActiveContexts();
+    await orch.stopAndDrain(3000);
     db.close();
     await new Promise<void>((resolve) => server.close(() => resolve()));
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it('escalates unknown question, learns answer in Q&A memory, pauses for approval, then confirms submission with evidence', async () => {
+  it('escalates unknown question, learns answer, pauses with single-use approval token, confirms with evidence, and blocks replay/duplicates', async () => {
     const resumesDir = path.join(tmpDir, 'resumes');
     fs.mkdirSync(resumesDir, { recursive: true });
     const sampleResumePath = path.join(resumesDir, 'arthur_cv.txt');
     fs.writeFileSync(sampleResumePath, 'Arthur Benfica — Engenheiro de Software Full Stack', 'utf8');
 
-    const profile = repos.saveProfile({
+    repos.saveProfile({
       fullName: 'Arthur Benfica',
       email: 'arthur@exemplo.com',
       phone: '+55 11 99999-0000',
@@ -296,14 +370,8 @@ describe('E2E Controlled Application Flow (Playwright Real Browser)', () => {
       analysis: null,
     });
 
-    // Step 1: Unknown required question -> escalates (and ignores pipeline description of technical test!)
-    const step1 = await agent.runApplication({
-      job,
-      profile,
-      mode: 'assisted',
-      submitApproved: false,
-      headless: true,
-    });
+    // Step 1: Unknown required question -> escalates (and ignores pipeline description of technical test)
+    const step1 = await orch.prepareApplication(job.id, { headless: true });
     expect(step1.needsIntervention).toBe(true);
     expect(step1.application.status).toBe('awaiting_intervention');
     expect(submittedPayloadsCount).toBe(0);
@@ -316,46 +384,114 @@ describe('E2E Controlled Application Flow (Playwright Real Browser)', () => {
     // Step 2: User answers and saves to Q&A memory
     repos.resolveIntervention(pending[0].id, 'Não, apenas trabalho remoto do Brasil', true);
 
-    // Step 3: Assisted mode fills all fields, attaches managed resume, and STOPS before submit
-    const step2 = await agent.runApplication({
-      job,
-      profile,
-      mode: 'assisted',
-      submitApproved: false,
-      headless: true,
-    });
+    // Step 3: Preparation fills all fields, attaches managed resume, issues single-use token, and STOPS before submit
+    const step2 = await orch.prepareApplication(job.id, { headless: true });
     expect(step2.needsIntervention).toBe(false);
     expect(step2.application.status).toBe('awaiting_approval');
+    expect(step2.application.approvalToken).toBeTruthy();
     expect(submittedPayloadsCount).toBe(0);
 
-    // Step 4: User approves -> submits & verifies contextual post-submit confirmation + screenshot
-    const step3 = await agent.runApplication({
-      job,
-      profile,
-      mode: 'assisted',
-      submitApproved: true,
-      headless: true,
-    });
+    const approvalToken = step2.application.approvalToken!;
+
+    // Step 4: User approves with valid token -> submits & verifies contextual post-submit confirmation + screenshot
+    const step3 = await orch.approveAndSubmitApplication(job.id, approvalToken, { headless: true });
     expect(step3.application.status).toBe('confirmed');
+    expect(step3.application.approvalToken).toBeNull();
+    expect(step3.application.approvalUsedAt).toBeTruthy();
     expect(submittedPayloadsCount).toBe(1);
     expect(step3.application.evidence?.confirmationText).toMatch(/candidatura enviada/i);
     expect(step3.application.evidence?.screenshotPath).toBeTruthy();
     expect(fs.existsSync(step3.application.evidence!.screenshotPath!)).toBe(true);
 
-    // Step 5: Duplicate protection prevents submitting again
-    const step4 = await agent.runApplication({
-      job,
-      profile,
-      mode: 'assisted',
-      submitApproved: true,
-      headless: true,
-    });
-    expect(step4.application.status).toBe('confirmed');
+    // Step 5: Replaying the same approval token or attempting duplicate submission is strictly blocked
+    await expect(
+      orch.approveAndSubmitApplication(job.id, approvalToken, { headless: true })
+    ).rejects.toThrow(/confirmada/i);
     expect(submittedPayloadsCount).toBe(1);
   }, 45000);
 
-  it('rejects false-positive confirmation phrases appearing BEFORE submit or without post-submit state transition', async () => {
-    const profile = repos.getProfile();
+  it('never submits when clicking Prepare even in Autonomous mode, and only submits via explicit autonomous execution', async () => {
+    repos.savePlatform('greenhouse', { enabled: true, allowAutonomous: true });
+    repos.saveSettings({ operationMode: 'autonomous' });
+
+    const { record: autoJob } = repos.upsertJob({
+      externalId: 'local-auto-1',
+      platform: 'greenhouse',
+      title: 'Dev Frontend Autônomo',
+      company: 'Auto Corp',
+      location: 'Remoto',
+      workMode: 'remote',
+      contractType: 'clt',
+      salaryText: null,
+      description: 'React e TypeScript',
+      url: `${baseUrl}/autonomous-form`,
+      applyUrl: `${baseUrl}/autonomous-form`,
+      postedAt: new Date().toISOString(),
+      fingerprint: 'e2e-fp-auto-1',
+      status: 'analyzed',
+      discardReason: null,
+      score: 95,
+      analysis: null,
+    });
+
+    // Clicking "Preparar candidatura" MUST stop at awaiting_approval with ZERO submissions!
+    const prep = await orch.prepareApplication(autoJob.id, { headless: true });
+    expect(prep.application.status).toBe('awaiting_approval');
+    expect(autoFormSubmittedCount).toBe(0);
+
+    // Explicit autonomous execution submits cleanly
+    const autoRes = await orch.executeAutonomousApplication(autoJob.id, { headless: true });
+    expect(autoRes.application.status).toBe('confirmed');
+    expect(autoFormSubmittedCount).toBe(1);
+
+    // Restore assisted mode for subsequent tests
+    repos.saveSettings({ operationMode: 'assisted' });
+    repos.savePlatform('greenhouse', { enabled: true, allowAutonomous: false });
+  }, 45000);
+
+  it('invalidates approval and aborts submission when the live form changes after preparation', async () => {
+    mutableFormVersion = 1;
+    mutableSubmittedCount = 0;
+
+    const { record: mutJob } = repos.upsertJob({
+      externalId: 'local-mutable',
+      platform: 'lever',
+      title: 'Engenheiro QA',
+      company: 'Mutable Corp',
+      location: 'Remoto',
+      workMode: 'remote',
+      contractType: 'clt',
+      salaryText: null,
+      description: 'Teste de integridade do formulário',
+      url: `${baseUrl}/mutable-form`,
+      applyUrl: `${baseUrl}/mutable-form`,
+      postedAt: new Date().toISOString(),
+      fingerprint: 'e2e-fp-mutable',
+      status: 'analyzed',
+      discardReason: null,
+      score: 88,
+      analysis: null,
+    });
+
+    // 1. Prepare on form version 1
+    const prep = await orch.prepareApplication(mutJob.id, { headless: true });
+    expect(prep.application.status).toBe('awaiting_approval');
+    const token = prep.application.approvalToken!;
+
+    // 2. Remote portal alters the form structure (v2 adds a field) before user clicks Approve
+    mutableFormVersion = 2;
+
+    // 3. Approving MUST detect the form drift before clicking Submit, abort, and invalidate approval!
+    const submitAttempt = await orch.approveAndSubmitApplication(mutJob.id, token, {
+      headless: true,
+    });
+    expect(mutableSubmittedCount).toBe(0);
+    expect(submitAttempt.submitClicked).toBe(false);
+    expect(submitAttempt.application.status).toBe('cancelled');
+    expect(submitAttempt.application.errorMessage).toMatch(/alterações relevantes/i);
+  }, 45000);
+
+  it('marks inconclusive post-submit as submission_pending_verification, preserves evidence, and blocks automatic retries', async () => {
     const { record: fpJob } = repos.upsertJob({
       externalId: 'local-fp-confirm',
       platform: 'lever',
@@ -365,7 +501,7 @@ describe('E2E Controlled Application Flow (Playwright Real Browser)', () => {
       workMode: 'remote',
       contractType: 'clt',
       salaryText: null,
-      description: 'Teste anti falso positivo',
+      description: 'Teste anti falso positivo e confirmação pendente',
       url: `${baseUrl}/false-positive-confirmation`,
       applyUrl: `${baseUrl}/false-positive-confirmation`,
       postedAt: new Date().toISOString(),
@@ -376,32 +512,36 @@ describe('E2E Controlled Application Flow (Playwright Real Browser)', () => {
       analysis: null,
     });
 
-    // Assisted preparation MUST pause at awaiting_approval and NEVER mark confirmed before submit
-    const prep = await agent.runApplication({
-      job: fpJob,
-      profile,
-      mode: 'assisted',
-      submitApproved: false,
-      headless: true,
-    });
+    // Assisted preparation pauses at awaiting_approval (NEVER confirms before submit)
+    const prep = await orch.prepareApplication(fpJob.id, { headless: true });
     expect(prep.application.status).toBe('awaiting_approval');
+    const token = prep.application.approvalToken!;
 
-    // Even after clicking submit on a form that prevents submission and keeps the same page/form,
-    // agent MUST reject the pre-existing phrase as a false positive!
-    const afterFakeSubmit = await agent.runApplication({
-      job: fpJob,
-      profile,
-      mode: 'assisted',
-      submitApproved: true,
+    // Submit clicked on a form that does NOT produce contextual post-submit confirmation ->
+    // MUST persist as 'submission_pending_verification' (NOT 'failed'), preserve screenshot,
+    // create human verification intervention, and block subsequent retries!
+    const afterUncertainSubmit = await orch.approveAndSubmitApplication(fpJob.id, token, {
       headless: true,
     });
-    expect(afterFakeSubmit.application.status).toBe('failed');
-    expect(afterFakeSubmit.application.errorMessage).toMatch(/evidência contextual/i);
-  }, 35000);
+    expect(afterUncertainSubmit.application.status).toBe('submission_pending_verification');
+    expect(afterUncertainSubmit.needsIntervention).toBe(true);
+    expect(afterUncertainSubmit.application.evidence?.screenshotPath).toBeTruthy();
+    expect(fs.existsSync(afterUncertainSubmit.application.evidence!.screenshotPath!)).toBe(true);
+    expect(repos.getJobById(fpJob.id)?.status).toBe('submission_pending_verification');
+
+    const verifyIntervention = repos
+      .listInterventions('pending')
+      .find((i) => i.jobId === fpJob.id && i.reason === 'submission_verification');
+    expect(verifyIntervention).toBeTruthy();
+
+    // Automatic re-attempt is strictly blocked while pending verification
+    const blockedRetry = await orch.prepareApplication(fpJob.id, { headless: true });
+    expect(blockedRetry.application.status).toBe('submission_pending_verification');
+    expect(blockedRetry.needsIntervention).toBe(true);
+    expect(blockedRetry.submitClicked).toBe(false);
+  }, 45000);
 
   it('handles multi-step wizard with input[type=button], radios, required checkboxes, legal consent resolution without infinite loop, and input[type=submit]', async () => {
-    const profile = repos.getProfile();
-    // Pre-populate non-legal answers in Q&A memory
     repos.saveQaMemory({
       questionOriginal: 'Qual sua preferência de modalidade?',
       answer: 'Remoto',
@@ -431,33 +571,19 @@ describe('E2E Controlled Application Flow (Playwright Real Browser)', () => {
       analysis: null,
     });
 
-    // 1. Navigates via input[type="button"], ignores pipeline description of technical test,
-    //    and escalates ONLY the required LGPD legal consent
-    const r1 = await agent.runApplication({
-      job: wizJob,
-      profile,
-      mode: 'assisted',
-      submitApproved: false,
-      headless: true,
-    });
+    // 1. Escalates ONLY the required LGPD legal consent
+    const r1 = await orch.prepareApplication(wizJob.id, { headless: true });
     expect(r1.needsIntervention).toBe(true);
     const consentItem = repos
       .listInterventions('pending')
       .find((i) => i.jobId === wizJob.id && i.reason === 'legal_consent');
     expect(consentItem).toBeTruthy();
 
-    // 2. User explicitly approves the legal consent for THIS job (NOT saved globally)
+    // 2. User approves legal consent for THIS job (NOT saved globally)
     repos.resolveIntervention(consentItem!.id, 'Sim', false);
 
-    // 3. Agent resumes, checks radio + required checkbox + resolved LGPD consent, clicks "Próximo",
-    //    fills step 2, and pauses at awaiting_approval without recreating the consent intervention!
-    const r2 = await agent.runApplication({
-      job: wizJob,
-      profile,
-      mode: 'assisted',
-      submitApproved: false,
-      headless: true,
-    });
+    // 3. Resumes, fills step 1 + step 2, and stops at awaiting_approval without recreating consent intervention
+    const r2 = await orch.prepareApplication(wizJob.id, { headless: true });
     expect(r2.needsIntervention).toBe(false);
     expect(r2.application.status).toBe('awaiting_approval');
     expect(wizardSubmittedCount).toBe(0);
@@ -466,11 +592,7 @@ describe('E2E Controlled Application Flow (Playwright Real Browser)', () => {
     ).toHaveLength(0);
 
     // 4. User approves -> clicks input[type="submit"] -> confirms!
-    const r3 = await agent.runApplication({
-      job: wizJob,
-      profile,
-      mode: 'assisted',
-      submitApproved: true,
+    const r3 = await orch.approveAndSubmitApplication(wizJob.id, r2.application.approvalToken!, {
       headless: true,
     });
     expect(r3.application.status).toBe('confirmed');
@@ -481,7 +603,7 @@ describe('E2E Controlled Application Flow (Playwright Real Browser)', () => {
   it('serializes concurrent platform profile locks and releases locks even on errors', async () => {
     const timeline: string[] = [];
 
-    const first = agent
+    const first = orch.playwrightAgent
       .withPlatformLock('greenhouse', async () => {
         timeline.push('start-1');
         await new Promise((r) => setTimeout(r, 80));
@@ -490,7 +612,7 @@ describe('E2E Controlled Application Flow (Playwright Real Browser)', () => {
       })
       .catch(() => 'caught');
 
-    const second = agent.withPlatformLock('greenhouse', async () => {
+    const second = orch.playwrightAgent.withPlatformLock('greenhouse', async () => {
       timeline.push('start-2');
       await new Promise((r) => setTimeout(r, 20));
       timeline.push('end-2');
@@ -504,7 +626,6 @@ describe('E2E Controlled Application Flow (Playwright Real Browser)', () => {
   });
 
   it('detects CAPTCHA and escalates to user intervention without ever bypassing it', async () => {
-    const profile = repos.getProfile();
     const { record: captchaJob } = repos.upsertJob({
       externalId: 'local-captcha',
       platform: 'gupy',
@@ -525,13 +646,7 @@ describe('E2E Controlled Application Flow (Playwright Real Browser)', () => {
       analysis: null,
     });
 
-    const res = await agent.runApplication({
-      job: captchaJob as JobRecord,
-      profile,
-      mode: 'assisted',
-      submitApproved: false,
-      headless: true,
-    });
+    const res = await orch.prepareApplication(captchaJob.id as JobRecord['id'], { headless: true });
 
     expect(res.needsIntervention).toBe(true);
     expect(res.application.status).toBe('awaiting_intervention');

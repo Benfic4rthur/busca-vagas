@@ -94,13 +94,17 @@ export const DashboardPage: React.FC<Props> = ({
         <div className="card">
           <div className="kpi-label">Candidaturas confirmadas</div>
           <div className="kpi-value">{metrics?.confirmedApplications ?? 0}</div>
-          <div className="kpi-meta">{metrics?.awaitingApproval ?? 0} aguardando aprovação</div>
+          <div className="kpi-meta">
+            {metrics?.awaitingApproval ?? 0} aprovação ·{' '}
+            {metrics?.pendingVerificationApplications ?? 0} verificação
+          </div>
         </div>
         <div className="card">
           <div className="kpi-label">Intervenções pendentes</div>
           <div className="kpi-value">{metrics?.pendingInterventions ?? 0}</div>
           <div className="kpi-meta">
-            Fila: {agentStatus.pendingTasks} pendentes · {agentStatus.pausedQuotaTasks} por cota
+            Fila: {agentStatus.pendingTasks} pendentes · {agentStatus.pausedQuotaTasks} cota ·{' '}
+            {agentStatus.deferredDailyLimitTasks} adiadas
           </div>
         </div>
       </div>

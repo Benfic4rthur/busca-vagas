@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import { dialog, ipcMain, shell, type BrowserWindow } from 'electron';
 import {
   AddGroqKeySchema,
+  ApproveSubmitSchema,
   IdSchema,
   IPC_CHANNELS,
   JobsFilterSchema,
@@ -13,6 +14,7 @@ import {
   ToggleKeySchema,
   UpdateJobStatusSchema,
   ValidateModelsSchema,
+  VerifySubmissionSchema,
 } from '../../shared/ipc';
 import { isSafeHttpUrl } from '../../shared/security';
 import type { AppRepositories } from '../db/repositories';
@@ -47,24 +49,31 @@ export function registerIpcHandlers(deps: {
   });
   ipcMain.handle(IPC_CHANNELS.AGENT_PREPARE_APPLY, async (_, rawId: unknown) => {
     const jobId = IdSchema.parse(rawId);
-    await orchestrator.prepareOrSubmitApplication(jobId, false);
-    return { ok: true };
+    const result = await orchestrator.prepareApplication(jobId);
+    return { ok: true, application: result.application };
   });
-  ipcMain.handle(IPC_CHANNELS.AGENT_APPROVE_SUBMIT, async (_, rawId: unknown) => {
-    const jobId = IdSchema.parse(rawId);
-    await orchestrator.prepareOrSubmitApplication(jobId, true);
-    return { ok: true };
+  ipcMain.handle(IPC_CHANNELS.AGENT_APPROVE_SUBMIT, async (_, raw: unknown) => {
+    const data = ApproveSubmitSchema.parse(raw);
+    const result = await orchestrator.approveAndSubmitApplication(data.jobId, data.approvalToken);
+    return { ok: true, application: result.application };
+  });
+  ipcMain.handle(IPC_CHANNELS.AGENT_VERIFY_SUBMISSION, (_, raw: unknown) => {
+    const data = VerifySubmissionSchema.parse(raw);
+    return orchestrator.verifySubmission(data.applicationId, data.verdict, data.note);
   });
   ipcMain.handle(IPC_CHANNELS.AGENT_CANCEL_APPLICATION, (_, rawId: unknown) => {
     const appId = IdSchema.parse(rawId);
     const existing = repos.getApplicationById(appId);
-    if (existing && existing.status !== 'confirmed') {
-      const job = repos.getJobById(existing.jobId);
-      if (job) {
-        repos.createOrUpdateApplication({ job, mode: existing.mode, status: 'cancelled' });
-        repos.updateJobStatus(job.id, 'analyzed');
-      }
+    if (!existing) return { ok: true };
+    if (existing.status === 'confirmed') {
+      throw new Error('Não é possível cancelar uma candidatura já confirmada.');
     }
+    if (existing.status === 'submission_pending_verification') {
+      throw new Error(
+        'Esta candidatura aguarda verificação manual de envio. Confirme se foi recebida ou marque como não enviada.'
+      );
+    }
+    repos.invalidateApplicationApproval(existing.id, 'Candidatura cancelada pelo usuário.');
     return { ok: true };
   });
 
@@ -158,7 +167,35 @@ export function registerIpcHandlers(deps: {
     const data = ResolveInterventionSchema.parse(raw);
     const resolved = repos.resolveIntervention(data.id, data.answer, data.saveToMemory);
     if (resolved) {
-      orchestrator.taskQueue.enqueue('prepare_application', { jobId: resolved.jobId });
+      if (resolved.reason === 'submission_verification') {
+        // Submission verification NEVER auto-re-enqueues an application; it updates verification verdict explicitly.
+        const app = resolved.applicationId
+          ? repos.getApplicationById(resolved.applicationId)
+          : repos.getApplicationByJobId(resolved.jobId);
+        if (app && app.status === 'submission_pending_verification') {
+          const isConfirmed = /^(sim|s|yes|y|confirmad[ao]|enviad[ao]|recebid[ao])/i.test(
+            data.answer.trim()
+          );
+          const isNotSubmitted = /^(n[ãa]o|n|no|falhou|n[ãa]o enviad[ao]|n[ãa]o registrad[ao])/i.test(
+            data.answer.trim()
+          );
+          if (isConfirmed) {
+            orchestrator.verifySubmission(app.id, 'confirmed', data.answer);
+          } else if (isNotSubmitted) {
+            orchestrator.verifySubmission(app.id, 'not_submitted', data.answer);
+          }
+        }
+      } else {
+        const settings = repos.getSettings();
+        const existingApp = repos.getApplicationByJobId(resolved.jobId);
+        const canResumePrepare =
+          settings.operationMode !== 'manual' &&
+          existingApp?.status !== 'confirmed' &&
+          existingApp?.status !== 'submission_pending_verification';
+        if (canResumePrepare) {
+          orchestrator.taskQueue.enqueue('prepare_application', { jobId: resolved.jobId });
+        }
+      }
     }
     return resolved;
   });

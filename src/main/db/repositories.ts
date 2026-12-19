@@ -24,7 +24,9 @@ import type {
   TaskStatus,
   TaskType,
 } from '../../shared/types';
+import { getLocalDateKey, getNextLocalDayStartIso } from '../../shared/date';
 import { maskApiKey, redactSecrets } from '../../shared/security';
+import { computeProfileApprovalHash } from '../apply/approvalGuard';
 import type { SecretProvider } from '../security/secretStore';
 import type { SqliteDatabase } from './database';
 
@@ -210,9 +212,14 @@ export function normalizeQuestion(q: string): string {
 export class AppRepositories {
   constructor(
     private readonly db: SqliteDatabase,
-    private readonly secrets: SecretProvider
+    private readonly secrets: SecretProvider,
+    private readonly nowProvider: () => Date = () => new Date()
   ) {
     this.ensureDefaults();
+  }
+
+  now(): Date {
+    return this.nowProvider();
   }
 
   private ensureDefaults(): void {
@@ -251,18 +258,54 @@ export class AppRepositories {
 
   saveProfile(profile: Partial<ProfessionalProfile>): ProfessionalProfile {
     const current = this.getProfile();
+    const prevHash = computeProfileApprovalHash(current);
     const merged: ProfessionalProfile = {
       ...current,
       ...profile,
       id: 'primary',
-      updatedAt: new Date().toISOString(),
+      updatedAt: this.nowProvider().toISOString(),
     };
-    this.db.run(
-      `INSERT INTO profile (id, data_json, updated_at) VALUES (?, ?, ?)
-       ON CONFLICT(id) DO UPDATE SET data_json = excluded.data_json, updated_at = excluded.updated_at`,
-      ['primary', JSON.stringify(merged), merged.updatedAt]
-    );
+    const nextHash = computeProfileApprovalHash(merged);
+
+    this.db.transaction(() => {
+      this.db.run(
+        `INSERT INTO profile (id, data_json, updated_at) VALUES (?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET data_json = excluded.data_json, updated_at = excluded.updated_at`,
+        ['primary', JSON.stringify(merged), merged.updatedAt]
+      );
+      if (prevHash !== nextHash) {
+        this.invalidateStaleApprovalsForProfileChange(nextHash);
+      }
+    });
     return merged;
+  }
+
+  invalidateStaleApprovalsForProfileChange(currentProfileHash: string): number {
+    const stale = this.db.all<{ id: string; job_id: string }>(
+      `SELECT id, job_id FROM applications
+       WHERE status = 'awaiting_approval'
+         AND (approval_profile_hash IS NULL OR approval_profile_hash != ?)`,
+      [currentProfileHash]
+    );
+    if (stale.length === 0) return 0;
+    const now = this.nowProvider().toISOString();
+    const msg =
+      'Aprovação invalidada automaticamente: o perfil profissional foi alterado após a preparação. Prepare a candidatura novamente para revisar.';
+    for (const row of stale) {
+      this.db.run(
+        `UPDATE applications
+         SET status = 'cancelled',
+             approval_token = NULL,
+             error_message = ?,
+             updated_at = ?
+         WHERE id = ? AND status = 'awaiting_approval'`,
+        [msg, now, row.id]
+      );
+      this.db.run(`UPDATE jobs SET status = 'analyzed' WHERE id = ? AND status = 'awaiting_approval'`, [
+        row.job_id,
+      ]);
+    }
+    return stale.length;
   }
 
   // ---- SETTINGS ----
@@ -705,6 +748,11 @@ export class AppRepositories {
       filledFields: JSON.parse(String(r.filled_fields_json || '{}')) as Record<string, string>,
       evidence: r.evidence_json ? (JSON.parse(String(r.evidence_json)) as ApplicationEvidence) : null,
       errorMessage: r.error_message ? String(r.error_message) : null,
+      approvalToken: r.approval_token ? String(r.approval_token) : null,
+      approvalProfileHash: r.approval_profile_hash ? String(r.approval_profile_hash) : null,
+      approvalFormHash: r.approval_form_hash ? String(r.approval_form_hash) : null,
+      approvalUsedAt: r.approval_used_at ? String(r.approval_used_at) : null,
+      submittedLocalDate: r.submitted_local_date ? String(r.submitted_local_date) : null,
       createdAt: String(r.created_at),
       updatedAt: String(r.updated_at),
       submittedAt: r.submitted_at ? String(r.submitted_at) : null,
@@ -721,18 +769,54 @@ export class AppRepositories {
     evidence?: ApplicationEvidence | null;
     errorMessage?: string | null;
     submittedAt?: string | null;
+    submittedLocalDate?: string | null;
+    approvalToken?: string | null;
+    approvalProfileHash?: string | null;
+    approvalFormHash?: string | null;
+    approvalUsedAt?: string | null;
   }): ApplicationRecord {
     const existing = this.getApplicationByJobId(input.job.id);
-    const now = new Date().toISOString();
+    const nowDate = this.nowProvider();
+    const now = nowDate.toISOString();
+    const isSubmittedState =
+      input.status === 'confirmed' || input.status === 'submission_pending_verification';
+    const computedLocalDate =
+      input.submittedLocalDate !== undefined
+        ? input.submittedLocalDate
+        : isSubmittedState
+          ? getLocalDateKey(input.submittedAt ? new Date(input.submittedAt) : nowDate)
+          : existing?.submittedLocalDate ?? null;
+
     if (existing) {
-      if (existing.status === 'confirmed') {
-        // Hard guard against duplicate applications
+      if (
+        existing.status === 'confirmed' ||
+        existing.status === 'submission_pending_verification'
+      ) {
+        // Hard guard against duplicate or unverified re-submission
         return existing;
       }
+
+      const nextApprovalToken =
+        input.approvalToken !== undefined
+          ? input.approvalToken
+          : input.status === 'awaiting_approval'
+            ? existing.approvalToken
+            : null;
+      const nextApprovalProfileHash =
+        input.approvalProfileHash !== undefined
+          ? input.approvalProfileHash
+          : existing.approvalProfileHash;
+      const nextApprovalFormHash =
+        input.approvalFormHash !== undefined ? input.approvalFormHash : existing.approvalFormHash;
+      const nextApprovalUsedAt =
+        input.approvalUsedAt !== undefined ? input.approvalUsedAt : existing.approvalUsedAt;
+
       this.db.run(
         `UPDATE applications SET
           mode = ?, status = ?, cover_letter = ?, tailored_resume_path = ?,
           filled_fields_json = ?, evidence_json = ?, error_message = ?,
+          approval_token = ?, approval_profile_hash = ?, approval_form_hash = ?,
+          approval_used_at = ?, submitted_local_date = ?,
           updated_at = ?, submitted_at = ?
          WHERE id = ?`,
         [
@@ -751,8 +835,17 @@ export class AppRepositories {
               ? JSON.stringify(existing.evidence)
               : null,
           input.errorMessage !== undefined ? input.errorMessage : existing.errorMessage,
+          nextApprovalToken,
+          nextApprovalProfileHash,
+          nextApprovalFormHash,
+          nextApprovalUsedAt,
+          computedLocalDate,
           now,
-          input.submittedAt !== undefined ? input.submittedAt : existing.submittedAt,
+          input.submittedAt !== undefined
+            ? input.submittedAt
+            : isSubmittedState && !existing.submittedAt
+              ? now
+              : existing.submittedAt,
           existing.id,
         ]
       );
@@ -760,12 +853,15 @@ export class AppRepositories {
     }
 
     const id = crypto.randomUUID();
+    const initialSubmittedAt =
+      input.submittedAt !== undefined ? input.submittedAt : isSubmittedState ? now : null;
     this.db.run(
       `INSERT INTO applications (
         id, job_id, job_title, company, platform, mode, status,
         cover_letter, tailored_resume_path, filled_fields_json, evidence_json,
-        error_message, created_at, updated_at, submitted_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        error_message, approval_token, approval_profile_hash, approval_form_hash,
+        approval_used_at, submitted_local_date, created_at, updated_at, submitted_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         id,
         input.job.id,
@@ -779,12 +875,233 @@ export class AppRepositories {
         JSON.stringify(input.filledFields ?? {}),
         input.evidence ? JSON.stringify(input.evidence) : null,
         input.errorMessage ?? null,
+        input.approvalToken ?? null,
+        input.approvalProfileHash ?? null,
+        input.approvalFormHash ?? null,
+        input.approvalUsedAt ?? null,
+        computedLocalDate,
         now,
         now,
-        input.submittedAt ?? null,
+        initialSubmittedAt,
       ]
     );
     return this.getApplicationById(id)!;
+  }
+
+  /**
+   * Atomically validates and consumes a single-use approval token in the main process.
+   * Ensures the application is strictly in awaiting_approval, matches the current profile hash,
+   * and can never be replayed or approved concurrently.
+   */
+  consumeApplicationApproval(input: {
+    jobId: string;
+    approvalToken: string;
+    expectedProfileHash: string;
+  }):
+    | {
+        ok: true;
+        application: ApplicationRecord;
+        expectedFormHash: string | null;
+        expectedProfileHash: string;
+      }
+    | {
+        ok: false;
+        code: 'not_found' | 'wrong_status' | 'invalid_token' | 'already_used' | 'profile_changed';
+        reason: string;
+      } {
+    return this.db.transaction(() => {
+      const existing = this.getApplicationByJobId(input.jobId);
+      if (!existing) {
+        return {
+          ok: false as const,
+          code: 'not_found' as const,
+          reason: 'Nenhuma candidatura preparada foi encontrada para esta vaga.',
+        };
+      }
+
+      if (existing.status !== 'awaiting_approval') {
+        if (existing.approvalUsedAt) {
+          return {
+            ok: false as const,
+            code: 'already_used' as const,
+            reason:
+              'Esta aprovação já foi consumida anteriormente e não pode ser reutilizada.',
+          };
+        }
+        return {
+          ok: false as const,
+          code: 'wrong_status' as const,
+          reason: `A candidatura não está aguardando aprovação (status atual: ${existing.status}).`,
+        };
+      }
+
+      if (existing.approvalUsedAt) {
+        return {
+          ok: false as const,
+          code: 'already_used' as const,
+          reason: 'Esta aprovação já foi utilizada anteriormente.',
+        };
+      }
+
+      if (!existing.approvalToken || existing.approvalToken !== input.approvalToken) {
+        return {
+          ok: false as const,
+          code: 'invalid_token' as const,
+          reason:
+            'Autorização de envio inválida ou expirada. Prepare a candidatura novamente antes de aprovar.',
+        };
+      }
+
+      const now = this.nowProvider().toISOString();
+      if (
+        !existing.approvalProfileHash ||
+        existing.approvalProfileHash !== input.expectedProfileHash
+      ) {
+        const msg =
+          'Aprovação invalidada: o perfil profissional foi alterado após a preparação. Prepare a candidatura novamente para revisar.';
+        this.db.run(
+          `UPDATE applications
+           SET status = 'cancelled', approval_token = NULL, error_message = ?, updated_at = ?
+           WHERE id = ? AND status = 'awaiting_approval'`,
+          [msg, now, existing.id]
+        );
+        this.db.run(`UPDATE jobs SET status = 'analyzed' WHERE id = ?`, [existing.jobId]);
+        return {
+          ok: false as const,
+          code: 'profile_changed' as const,
+          reason: msg,
+        };
+      }
+
+      const changed = this.db.runAndGetChanges(
+        `UPDATE applications
+         SET status = 'submitting',
+             approval_token = NULL,
+             approval_used_at = ?,
+             updated_at = ?
+         WHERE id = ?
+           AND status = 'awaiting_approval'
+           AND approval_token = ?
+           AND approval_used_at IS NULL
+           AND approval_profile_hash = ?`,
+        [now, now, existing.id, input.approvalToken, input.expectedProfileHash]
+      );
+
+      if (changed !== 1) {
+        return {
+          ok: false as const,
+          code: 'already_used' as const,
+          reason: 'Aprovação já consumida por outra execução concorrente.',
+        };
+      }
+
+      const updated = this.getApplicationById(existing.id)!;
+      return {
+        ok: true as const,
+        application: updated,
+        expectedFormHash: existing.approvalFormHash,
+        expectedProfileHash: existing.approvalProfileHash,
+      };
+    });
+  }
+
+  invalidateApplicationApproval(applicationId: string, reason: string): ApplicationRecord | null {
+    return this.db.transaction(() => {
+      const existing = this.getApplicationById(applicationId);
+      if (
+        !existing ||
+        existing.status === 'confirmed' ||
+        existing.status === 'submission_pending_verification'
+      ) {
+        return existing;
+      }
+      const now = this.nowProvider().toISOString();
+      this.db.run(
+        `UPDATE applications
+         SET status = 'cancelled',
+             approval_token = NULL,
+             error_message = ?,
+             updated_at = ?
+         WHERE id = ?`,
+        [reason, now, existing.id]
+      );
+      this.db.run(`UPDATE jobs SET status = 'analyzed' WHERE id = ?`, [existing.jobId]);
+      return this.getApplicationById(existing.id);
+    });
+  }
+
+  /**
+   * Explicitly resolves an inconclusive submission after human verification.
+   * Only this explicit human action can transition a submission_pending_verification record.
+   */
+  resolveSubmissionVerification(
+    applicationId: string,
+    verdict: 'confirmed' | 'not_submitted',
+    note?: string
+  ): ApplicationRecord | null {
+    return this.db.transaction(() => {
+      const existing = this.getApplicationById(applicationId);
+      if (!existing || existing.status !== 'submission_pending_verification') {
+        return null;
+      }
+      const nowDate = this.nowProvider();
+      const now = nowDate.toISOString();
+      const cleanNote = note?.trim() ? ` ${note.trim()}` : '';
+
+      if (verdict === 'confirmed') {
+        const localDate = existing.submittedLocalDate ?? getLocalDateKey(nowDate);
+        const submittedAt = existing.submittedAt ?? now;
+        this.db.run(
+          `UPDATE applications
+           SET status = 'confirmed',
+               error_message = NULL,
+               submitted_at = ?,
+               submitted_local_date = ?,
+               updated_at = ?
+           WHERE id = ?`,
+          [submittedAt, localDate, now, existing.id]
+        );
+        this.db.run(`UPDATE jobs SET status = 'applied', discard_reason = NULL WHERE id = ?`, [
+          existing.jobId,
+        ]);
+        this.db.run(
+          `UPDATE interventions
+           SET status = 'resolved', user_answer = ?, save_to_memory = 0, resolved_at = ?
+           WHERE job_id = ? AND reason = 'submission_verification' AND status = 'pending'`,
+          [`Confirmada manualmente pelo usuário.${cleanNote}`, now, existing.jobId]
+        );
+      } else {
+        const reason = `Verificação humana confirmou que a candidatura NÃO foi registrada pela plataforma.${cleanNote}`;
+        this.db.run(
+          `UPDATE applications
+           SET status = 'failed',
+               error_message = ?,
+               submitted_at = NULL,
+               submitted_local_date = NULL,
+               updated_at = ?
+           WHERE id = ?`,
+          [reason, now, existing.id]
+        );
+        this.db.run(`UPDATE jobs SET status = 'analyzed', discard_reason = NULL WHERE id = ?`, [
+          existing.jobId,
+        ]);
+        const todayLocal = getLocalDateKey(nowDate);
+        this.db.run(
+          `UPDATE daily_apply_reservations
+           SET status = 'released', updated_at = ?
+           WHERE job_id = ? AND local_date = ? AND status IN ('in_flight', 'consumed')`,
+          [now, existing.jobId, todayLocal]
+        );
+        this.db.run(
+          `UPDATE interventions
+           SET status = 'resolved', user_answer = ?, save_to_memory = 0, resolved_at = ?
+           WHERE job_id = ? AND reason = 'submission_verification' AND status = 'pending'`,
+          [`Não enviada (verificado manualmente).${cleanNote}`, now, existing.jobId]
+        );
+      }
+
+      return this.getApplicationById(existing.id);
+    });
   }
 
   listApplications(limit = 200): ApplicationRecord[] {
@@ -795,13 +1112,123 @@ export class AppRepositories {
     return rows.map((r) => this.mapApplicationRow(r));
   }
 
-  countTodayApplications(): number {
-    const todayPrefix = new Date().toISOString().slice(0, 10);
-    const row = this.db.get<{ cnt: number }>(
-      `SELECT COUNT(*) as cnt FROM applications WHERE status = 'confirmed' AND submitted_at LIKE ?`,
-      [`${todayPrefix}%`]
+  /**
+   * Counts applications for the user's LOCAL calendar day (never UTC), including:
+   * - Confirmed applications submitted today (local date)
+   * - Inconclusive submissions pending verification from today (local date)
+   * - Active in-flight submission reservations for today (concurrency protection)
+   */
+  countTodayApplications(now?: Date): number {
+    const targetDate = now ?? this.nowProvider();
+    const localDate = getLocalDateKey(targetDate);
+    const countedJobIds = new Set<string>();
+
+    const appRows = this.db.all<{
+      job_id: string;
+      submitted_local_date: string | null;
+      submitted_at: string | null;
+    }>(
+      `SELECT job_id, submitted_local_date, submitted_at
+       FROM applications
+       WHERE status IN ('confirmed', 'submission_pending_verification')`
     );
-    return Number(row?.cnt ?? 0);
+
+    for (const row of appRows) {
+      if (row.submitted_local_date === localDate) {
+        countedJobIds.add(row.job_id);
+      } else if (!row.submitted_local_date && row.submitted_at) {
+        const parsed = new Date(row.submitted_at);
+        if (!Number.isNaN(parsed.getTime()) && getLocalDateKey(parsed) === localDate) {
+          countedJobIds.add(row.job_id);
+        }
+      }
+    }
+
+    const inFlightRows = this.db.all<{ job_id: string }>(
+      `SELECT job_id FROM daily_apply_reservations
+       WHERE local_date = ? AND status = 'in_flight'`,
+      [localDate]
+    );
+    for (const row of inFlightRows) {
+      countedJobIds.add(row.job_id);
+    }
+
+    return countedJobIds.size;
+  }
+
+  /**
+   * Atomically reserves one daily submission capacity slot inside a synchronous SQLite transaction.
+   * Prevents concurrent submissions from exceeding maxApplicationsPerDay.
+   */
+  tryReserveDailyApplicationSlot(
+    jobId: string,
+    maxPerDay: number,
+    now?: Date
+  ): {
+    reserved: boolean;
+    reservationId: string | null;
+    usedCount: number;
+    alreadyInFlight: boolean;
+    nextAvailableAt: string;
+  } {
+    return this.db.transaction(() => {
+      const targetDate = now ?? this.nowProvider();
+      const localDate = getLocalDateKey(targetDate);
+      const nextAvailableAt = getNextLocalDayStartIso(targetDate);
+
+      const activeForJob = this.db.get<{ id: string }>(
+        `SELECT id FROM daily_apply_reservations
+         WHERE job_id = ? AND local_date = ? AND status = 'in_flight' LIMIT 1`,
+        [jobId, localDate]
+      );
+      const usedCount = this.countTodayApplications(targetDate);
+
+      if (activeForJob) {
+        return {
+          reserved: false,
+          reservationId: null,
+          usedCount,
+          alreadyInFlight: true,
+          nextAvailableAt,
+        };
+      }
+
+      if (usedCount >= maxPerDay) {
+        return {
+          reserved: false,
+          reservationId: null,
+          usedCount,
+          alreadyInFlight: false,
+          nextAvailableAt,
+        };
+      }
+
+      const id = crypto.randomUUID();
+      const nowIso = targetDate.toISOString();
+      this.db.run(
+        `INSERT INTO daily_apply_reservations (id, local_date, job_id, status, created_at, updated_at)
+         VALUES (?, ?, ?, 'in_flight', ?, ?)`,
+        [id, localDate, jobId, nowIso, nowIso]
+      );
+
+      return {
+        reserved: true,
+        reservationId: id,
+        usedCount: usedCount + 1,
+        alreadyInFlight: false,
+        nextAvailableAt,
+      };
+    });
+  }
+
+  finalizeDailyApplicationSlot(reservationId: string, outcome: 'consumed' | 'released'): void {
+    const now = this.nowProvider().toISOString();
+    this.db.run(
+      `UPDATE daily_apply_reservations
+       SET status = ?, updated_at = ?
+       WHERE id = ? AND status = 'in_flight'`,
+      [outcome, now, reservationId]
+    );
   }
 
   // ---- INTERVENTIONS ----
@@ -1092,10 +1519,10 @@ export class AppRepositories {
   }
 
   claimNextDueTask(allowAutoResumeQuota = true): TaskRecord | null {
-    const now = new Date().toISOString();
+    const now = this.nowProvider().toISOString();
     const statusClause = allowAutoResumeQuota
-      ? `status IN ('pending', 'paused_quota')`
-      : `status = 'pending'`;
+      ? `status IN ('pending', 'deferred_daily_limit', 'paused_quota')`
+      : `status IN ('pending', 'deferred_daily_limit')`;
     const row = this.db.get<Record<string, unknown>>(
       `SELECT * FROM tasks
        WHERE ${statusClause} AND next_run_at <= ?
@@ -1105,7 +1532,7 @@ export class AppRepositories {
     if (!row) return null;
     const id = String(row.id);
     // Do NOT increment error attempts here; error attempts are incremented only on real execution errors,
-    // keeping quota pauses completely separate from error retries.
+    // keeping quota pauses and daily-limit deferrals completely separate from error retries.
     this.db.run(`UPDATE tasks SET status = 'running', updated_at = ? WHERE id = ?`, [now, id]);
     return this.listTasks(500).find((t) => t.id === id) ?? null;
   }
@@ -1153,17 +1580,141 @@ export class AppRepositories {
   }
 
   recoverInterruptedTasks(): number {
-    const running = this.db.all<{ id: string }>(
-      `SELECT id FROM tasks WHERE status = 'running'`
-    );
-    if (running.length === 0) return 0;
-    const now = new Date().toISOString();
-    this.db.run(
-      `UPDATE tasks SET status = 'pending', next_run_at = ?, last_error = 'Recuperada após reinicialização do aplicativo', updated_at = ?
-       WHERE status = 'running'`,
-      [now, now]
-    );
-    return running.length;
+    return this.db.transaction(() => {
+      const nowDate = this.nowProvider();
+      const now = nowDate.toISOString();
+      const todayLocal = getLocalDateKey(nowDate);
+
+      // 1. Any application interrupted mid-submit ('submitting') becomes 'submission_pending_verification'
+      //    so the app NEVER auto-resubmits an uncertain crashed submission after restart!
+      const midSubmitApps = this.db.all<{
+        id: string;
+        job_id: string;
+        job_title: string;
+        platform: string;
+        evidence_json: string | null;
+      }>(
+        `SELECT id, job_id, job_title, platform, evidence_json
+         FROM applications WHERE status = 'submitting'`
+      );
+
+      const protectedJobIds = new Set<string>();
+      for (const app of midSubmitApps) {
+        protectedJobIds.add(app.job_id);
+        this.db.run(
+          `UPDATE applications
+           SET status = 'submission_pending_verification',
+               approval_token = NULL,
+               submitted_at = COALESCE(submitted_at, ?),
+               submitted_local_date = COALESCE(submitted_local_date, ?),
+               error_message = 'O aplicativo foi encerrado durante o envio desta candidatura. Verifique na plataforma antes de qualquer nova tentativa.',
+               updated_at = ?
+           WHERE id = ?`,
+          [now, todayLocal, now, app.id]
+        );
+        this.db.run(`UPDATE jobs SET status = 'submission_pending_verification' WHERE id = ?`, [
+          app.job_id,
+        ]);
+        this.db.run(
+          `UPDATE daily_apply_reservations
+           SET status = 'consumed', updated_at = ?
+           WHERE job_id = ? AND status = 'in_flight'`,
+          [now, app.job_id]
+        );
+        const evidence = app.evidence_json
+          ? (JSON.parse(app.evidence_json) as ApplicationEvidence)
+          : null;
+        this.createIntervention({
+          jobId: app.job_id,
+          applicationId: app.id,
+          platform: app.platform as PlatformId,
+          reason: 'submission_verification',
+          title: 'Verificação manual de envio interrompido',
+          question: `O envio para "${app.job_title}" foi interrompido por reinicialização após iniciar a submissão. Confirme se a candidatura foi registrada pela plataforma.`,
+          pageUrl: evidence?.finalUrl ?? null,
+        });
+      }
+
+      // 2. Preserve existing 'submission_pending_verification' applications cleanly on restart
+      const pendingVerifyApps = this.db.all<{ job_id: string }>(
+        `SELECT job_id FROM applications WHERE status = 'submission_pending_verification'`
+      );
+      for (const app of pendingVerifyApps) {
+        protectedJobIds.add(app.job_id);
+        this.db.run(
+          `UPDATE jobs SET status = 'submission_pending_verification'
+           WHERE id = ? AND status != 'submission_pending_verification'`,
+          [app.job_id]
+        );
+      }
+
+      // 3. Release any remaining orphaned in-flight reservations that were not mid-submit
+      this.db.run(
+        `UPDATE daily_apply_reservations SET status = 'released', updated_at = ? WHERE status = 'in_flight'`,
+        [now]
+      );
+
+      // 4. Cancel queued/running submit or autonomous tasks for protected (uncertain) jobs,
+      //    and recover all other interrupted running tasks to pending.
+      const runningTasks = this.db.all<{ id: string; type: string; payload_json: string }>(
+        `SELECT id, type, payload_json FROM tasks WHERE status = 'running'`
+      );
+      let recovered = 0;
+      for (const t of runningTasks) {
+        const payload = JSON.parse(t.payload_json || '{}') as Record<string, unknown>;
+        const jobId = typeof payload.jobId === 'string' ? payload.jobId : null;
+        if (
+          jobId &&
+          protectedJobIds.has(jobId) &&
+          (t.type === 'submit_application' || t.type === 'autonomous_apply')
+        ) {
+          this.db.run(
+            `UPDATE tasks
+             SET status = 'cancelled',
+                 last_error = 'Cancelada na recuperação pós-reinicialização: envio anterior aguarda verificação humana.',
+                 updated_at = ?
+             WHERE id = ?`,
+            [now, t.id]
+          );
+        } else {
+          this.db.run(
+            `UPDATE tasks
+             SET status = 'pending',
+                 next_run_at = ?,
+                 last_error = 'Recuperada após reinicialização do aplicativo',
+                 updated_at = ?
+             WHERE id = ?`,
+            [now, now, t.id]
+          );
+          recovered++;
+        }
+      }
+
+      // Also cancel any pending/deferred submit/autonomous tasks for protected jobs
+      if (protectedJobIds.size > 0) {
+        const queuedSubmitTasks = this.db.all<{ id: string; payload_json: string }>(
+          `SELECT id, payload_json FROM tasks
+           WHERE type IN ('submit_application', 'autonomous_apply')
+             AND status IN ('pending', 'deferred_daily_limit', 'paused_quota')`
+        );
+        for (const t of queuedSubmitTasks) {
+          const payload = JSON.parse(t.payload_json || '{}') as Record<string, unknown>;
+          const jobId = typeof payload.jobId === 'string' ? payload.jobId : null;
+          if (jobId && protectedJobIds.has(jobId)) {
+            this.db.run(
+              `UPDATE tasks
+               SET status = 'cancelled',
+                   last_error = 'Cancelada: envio anterior aguarda verificação humana.',
+                   updated_at = ?
+               WHERE id = ?`,
+              [now, t.id]
+            );
+          }
+        }
+      }
+
+      return recovered;
+    });
   }
 
   // ---- ACTIVITY LOGS ----
@@ -1233,6 +1784,9 @@ export class AppRepositories {
     const discarded = jobs.filter((j) => j.status === 'discarded' || j.status === 'filtered_out' || j.status === 'expired');
     const confirmedApps = apps.filter((a) => a.status === 'confirmed').length;
     const awaitingApproval = apps.filter((a) => a.status === 'awaiting_approval').length;
+    const pendingVerificationApplications = apps.filter(
+      (a) => a.status === 'submission_pending_verification'
+    ).length;
     const avgScore =
       analyzed.length > 0
         ? Math.round(analyzed.reduce((acc, j) => acc + (j.score ?? 0), 0) / analyzed.length)
@@ -1262,6 +1816,7 @@ export class AppRepositories {
       discardedJobs: discarded.length,
       confirmedApplications: confirmedApps,
       awaitingApproval,
+      pendingVerificationApplications,
       pendingInterventions,
       averageScore: avgScore,
       todayApplications: this.countTodayApplications(),
@@ -1302,6 +1857,7 @@ export class AppRepositories {
         'groq_keys',
         'groq_quotas',
         'groq_usage',
+        'daily_apply_reservations',
         'applications',
         'interventions',
         'jobs',

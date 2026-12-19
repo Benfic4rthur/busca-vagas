@@ -42,6 +42,7 @@ const DEFAULT_STATUS: AgentRuntimeStatus = {
   pendingTasks: 0,
   runningTasks: 0,
   pausedQuotaTasks: 0,
+  deferredDailyLimitTasks: 0,
   nextQuotaResumeAt: null,
   todayApplications: 0,
   todayAnalyzed: 0,
@@ -133,7 +134,9 @@ export const App: React.FC = () => {
       id: 'applications',
       label: 'Candidaturas',
       icon: <FileCheck2 size={17} />,
-      badge: metrics?.awaitingApproval || undefined,
+      badge:
+        (metrics?.awaitingApproval ?? 0) + (metrics?.pendingVerificationApplications ?? 0) ||
+        undefined,
     },
     {
       id: 'interventions',

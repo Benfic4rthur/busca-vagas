@@ -109,6 +109,22 @@ export class SqliteDatabase {
     }
   }
 
+  runAndGetChanges(sql: string, params: SqlValue[] = []): number {
+    const db = this.ensureOpen();
+    const stmt = db.prepare(sql);
+    let changes = 0;
+    try {
+      stmt.run(params);
+      changes = db.getRowsModified();
+    } finally {
+      stmt.free();
+    }
+    if (!this.inTransaction) {
+      this.persist();
+    }
+    return changes;
+  }
+
   get<T = Record<string, unknown>>(sql: string, params: SqlValue[] = []): T | null {
     const db = this.ensureOpen();
     const stmt = db.prepare(sql);

@@ -2,6 +2,16 @@ import type { TaskRecord, TaskType } from '../../shared/types';
 import type { AppRepositories } from '../db/repositories';
 import { GroqQuotaExhaustedError } from '../groq/manager';
 
+export class DailyApplicationLimitError extends Error {
+  constructor(
+    message: string,
+    readonly resumeAt: string
+  ) {
+    super(message);
+    this.name = 'DailyApplicationLimitError';
+  }
+}
+
 export type TaskHandler = (task: TaskRecord) => Promise<void>;
 
 /**
@@ -42,19 +52,27 @@ export class PersistentTaskQueue {
     return recovered;
   }
 
-  enqueue(type: TaskType, payload: Record<string, unknown>, maxAttempts = 3): TaskRecord {
-    // Prevent duplicate identical active/pending tasks in the queue
+  enqueue(
+    type: TaskType,
+    payload: Record<string, unknown>,
+    maxAttempts = 3,
+    nextRunAt?: string
+  ): TaskRecord {
+    // Prevent duplicate identical active/pending/deferred tasks in the queue
     const sig = `${type}:${JSON.stringify(payload)}`;
     const existing = this.repos
       .listTasks(200)
       .find(
         (t) =>
-          (t.status === 'pending' || t.status === 'running' || t.status === 'paused_quota') &&
+          (t.status === 'pending' ||
+            t.status === 'running' ||
+            t.status === 'paused_quota' ||
+            t.status === 'deferred_daily_limit') &&
           `${t.type}:${JSON.stringify(t.payload)}` === sig
       );
     if (existing) return existing;
 
-    const task = this.repos.enqueueTask(type, payload, maxAttempts);
+    const task = this.repos.enqueueTask(type, payload, maxAttempts, nextRunAt);
     this.onStateChange?.();
     if (!this.isStopped && !this.isPaused) {
       void this.tick();
@@ -115,11 +133,13 @@ export class PersistentTaskQueue {
     runningCount: number;
     pendingCount: number;
     pausedQuotaCount: number;
+    deferredDailyLimitCount: number;
     nextQuotaResumeAt: string | null;
   } {
     const tasks = this.repos.listTasks(300);
     const pending = tasks.filter((t) => t.status === 'pending').length;
     const pausedQuota = tasks.filter((t) => t.status === 'paused_quota');
+    const deferredDailyLimit = tasks.filter((t) => t.status === 'deferred_daily_limit');
     const nextQuotaResumeAt =
       pausedQuota.length > 0
         ? pausedQuota
@@ -131,6 +151,7 @@ export class PersistentTaskQueue {
       runningCount: this.runningCount,
       pendingCount: pending,
       pausedQuotaCount: pausedQuota.length,
+      deferredDailyLimitCount: deferredDailyLimit.length,
       nextQuotaResumeAt,
     };
   }
@@ -230,6 +251,18 @@ export class PersistentTaskQueue {
           autoResume
             ? `Tarefa "${task.type}" pausada por cota Groq. Retomada automática agendada para ${err.resumeAt}.`
             : `Tarefa "${task.type}" pausada por cota Groq (retomada automática desativada; aguardando liberação manual).`
+        );
+      } else if (err instanceof DailyApplicationLimitError) {
+        // Daily application limit is NOT a failure: preserve attempts and defer until next local day
+        this.repos.updateTaskStatus(task.id, 'deferred_daily_limit', {
+          attempts: task.attempts,
+          nextRunAt: err.resumeAt,
+          lastError: err.message,
+        });
+        this.repos.addLog(
+          'warn',
+          'queue',
+          `Tarefa "${task.type}" adiada por limite diário de candidaturas. Nova tentativa agendada para ${err.resumeAt}.`
         );
       } else {
         this.recordSignatureFailure(task);

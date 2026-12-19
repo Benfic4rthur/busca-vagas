@@ -1,5 +1,7 @@
 export type OperationMode = 'manual' | 'assisted' | 'autonomous';
 
+export type ApplicationExecutionIntent = 'prepare' | 'submit_approved' | 'autonomous_apply';
+
 export type WorkMode = 'remote' | 'hybrid' | 'onsite' | 'any';
 export type ContractType = 'clt' | 'pj' | 'freelance' | 'internship' | 'temporary' | 'any';
 export type SeniorityLevel =
@@ -186,6 +188,7 @@ export type JobStatus =
   | 'applying'
   | 'awaiting_approval'
   | 'awaiting_intervention'
+  | 'submission_pending_verification'
   | 'applied'
   | 'discarded'
   | 'expired'
@@ -232,6 +235,7 @@ export type ApplicationStatus =
   | 'awaiting_approval'
   | 'awaiting_intervention'
   | 'submitting'
+  | 'submission_pending_verification'
   | 'confirmed'
   | 'failed'
   | 'cancelled';
@@ -258,6 +262,11 @@ export interface ApplicationRecord {
   filledFields: Record<string, string>;
   evidence: ApplicationEvidence | null;
   errorMessage: string | null;
+  approvalToken: string | null;
+  approvalProfileHash: string | null;
+  approvalFormHash: string | null;
+  approvalUsedAt: string | null;
+  submittedLocalDate: string | null;
   createdAt: string;
   updatedAt: string;
   submittedAt: string | null;
@@ -271,6 +280,7 @@ export type InterventionReason =
   | 'behavioral_assessment'
   | 'legal_consent'
   | 'approval_before_submit'
+  | 'submission_verification'
   | 'manual_review';
 
 export interface InterventionRecord {
@@ -290,8 +300,20 @@ export interface InterventionRecord {
   resolvedAt: string | null;
 }
 
-export type TaskType = 'search_jobs' | 'analyze_job' | 'prepare_application' | 'submit_application';
-export type TaskStatus = 'pending' | 'running' | 'paused_quota' | 'completed' | 'failed' | 'cancelled';
+export type TaskType =
+  | 'search_jobs'
+  | 'analyze_job'
+  | 'prepare_application'
+  | 'submit_application'
+  | 'autonomous_apply';
+export type TaskStatus =
+  | 'pending'
+  | 'running'
+  | 'paused_quota'
+  | 'deferred_daily_limit'
+  | 'completed'
+  | 'failed'
+  | 'cancelled';
 
 export interface TaskRecord {
   id: string;
@@ -346,6 +368,7 @@ export interface AgentRuntimeStatus {
   pendingTasks: number;
   runningTasks: number;
   pausedQuotaTasks: number;
+  deferredDailyLimitTasks: number;
   nextQuotaResumeAt: string | null;
   todayApplications: number;
   todayAnalyzed: number;
@@ -359,6 +382,7 @@ export interface DashboardMetrics {
   discardedJobs: number;
   confirmedApplications: number;
   awaitingApproval: number;
+  pendingVerificationApplications: number;
   pendingInterventions: number;
   averageScore: number;
   todayApplications: number;

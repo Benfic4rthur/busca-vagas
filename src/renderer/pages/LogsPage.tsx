@@ -61,7 +61,7 @@ export const LogsPage: React.FC<{ refreshTick: number }> = ({ refreshTick }) => 
                           ? 'tag-success'
                           : t.status === 'failed'
                             ? 'tag-danger'
-                            : t.status === 'paused_quota'
+                            : t.status === 'paused_quota' || t.status === 'deferred_daily_limit'
                               ? 'tag-warning'
                               : 'tag-accent'
                       }`}

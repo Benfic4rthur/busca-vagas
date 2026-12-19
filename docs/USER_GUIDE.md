@@ -18,9 +18,10 @@
    - Revise e edite dados pessoais, **portfólio**, **experiências**, **formação acadêmica**, **idiomas**, **certificações**, **moeda salarial (BRL/USD/EUR/GBP)**, preferências e critérios eliminatórios, e clique em **Salvar Perfil**.
 3. **Configurações:**
    - Escolha o modo de operação:
-     - **Manual:** busca, analisa e recomenda oportunidades; você se candidata manualmente.
-     - **Assistido (padrão recomendado):** o agente preenche os formulários, anexa currículo, gera carta personalizada e **aguarda sua aprovação** antes de clicar em Enviar.
-     - **Autônomo:** disponível apenas se você ativar o modo autônomo **e** autorizar explicitamente cada plataforma compatível (como Greenhouse, Lever ou Ashby).
+     - **Manual:** busca, analisa e recomenda oportunidades; o preenchimento e o envio automatizados ficam desabilitados e você se candidata manualmente pela URL da vaga.
+     - **Assistido (padrão recomendado):** o agente preenche os formulários, anexa currículo, gera carta personalizada e **aguarda sua aprovação** (vinculada ao estado atual do perfil e do formulário) antes de clicar em Enviar. Alterações no perfil ou no formulário exigem nova preparação antes do envio.
+     - **Autônomo:** disponível apenas se você ativar o modo autônomo **e** autorizar explicitamente cada plataforma compatível (como Greenhouse, Lever ou Ashby). Mesmo no modo autônomo, o botão **Preparar candidatura** apenas preenche o formulário e aguarda sua aprovação.
+   - **Limite diário e verificação pós-envio:** o teto diário de candidaturas considera o dia local do seu computador e adia automaticamente tarefas excedentes para o dia seguinte. Caso um envio seja acionado sem confirmação conclusiva da plataforma, a candidatura fica em **Verificação pendente** (com reenvio automático bloqueado) até que você confirme o recebimento ou marque como não enviada na tela **Candidaturas**.
    - Configure se deseja **retomar tarefas automaticamente após renovação de cota Groq** (`autoResumeAfterQuota`). Se desativar, tarefas pausadas por cota podem ser retomadas manualmente pelo botão no Dashboard.
 4. **Execução:** clique em **Buscar agora** para um ciclo imediato ou em **Iniciar** para operação contínua em segundo plano.
 
