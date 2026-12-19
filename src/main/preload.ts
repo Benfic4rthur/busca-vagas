@@ -5,10 +5,16 @@ import type {
   AgentRuntimeStatus,
   ApplicationRecord,
   AppSettings,
+  BatchGroqKeyItemInput,
+  BatchGroqKeyResult,
   DashboardMetrics,
   GroqApiKeyRecord,
   GroqModelInfo,
+  GroqModelLimitConfig,
   GroqModelValidationItem,
+  GroqOrgSource,
+  GroqPlanTier,
+  GroqQuotaDashboard,
   GroqQuotaState,
   GroqUsageSummary,
   InterventionRecord,
@@ -59,11 +65,28 @@ export interface BuscaVagasBridge {
   deleteQaMemory: (id: string) => Promise<{ ok: boolean }>;
 
   listGroqKeys: () => Promise<GroqApiKeyRecord[]>;
-  addGroqKey: (input: { label: string; orgGroup: string; apiKey: string }) => Promise<{
+  addGroqKey: (input: {
+    label: string;
+    orgGroup: string;
+    projectGroup?: string;
+    orgSource?: GroqOrgSource;
+    apiKey: string;
+    planTier?: GroqPlanTier;
+    allowPaidUsage?: boolean;
+  }) => Promise<{
     key: GroqApiKeyRecord;
     models: GroqModelInfo[];
     error: string | null;
   }>;
+  addGroqKeysBatch: (items: BatchGroqKeyItemInput[]) => Promise<BatchGroqKeyResult>;
+  updateGroqKeyMeta: (input: {
+    id: string;
+    label?: string;
+    orgGroup?: string;
+    projectGroup?: string;
+    planTier?: GroqPlanTier;
+    allowPaidUsage?: boolean;
+  }) => Promise<GroqApiKeyRecord | null>;
   validateGroqKey: (id: string) => Promise<{ valid: boolean; models: GroqModelInfo[]; error: string | null }>;
   toggleGroqKey: (id: string, isActive: boolean) => Promise<{ ok: boolean }>;
   deleteGroqKey: (id: string) => Promise<{ ok: boolean }>;
@@ -72,6 +95,21 @@ export interface BuscaVagasBridge {
   validateGroqModels: (input?: { models?: string[]; refreshRemote?: boolean }) => Promise<GroqModelValidationItem[]>;
   getGroqQuotas: () => Promise<GroqQuotaState[]>;
   getGroqUsage: () => Promise<GroqUsageSummary>;
+  getGroqDashboard: () => Promise<GroqQuotaDashboard>;
+  listGroqModelLimits: () => Promise<GroqModelLimitConfig[]>;
+  saveGroqModelLimit: (input: {
+    orgGroup?: string | null;
+    projectGroup?: string | null;
+    modelId: string;
+    tpm: number | null;
+    tpd: number | null;
+    rpm: number | null;
+    rpd: number | null;
+    itpm?: number | null;
+    otpm?: number | null;
+    isPaidModel?: boolean;
+  }) => Promise<GroqModelLimitConfig>;
+  deleteGroqModelLimit: (id: string) => Promise<{ ok: boolean }>;
 
   listJobs: (filter?: {
     status?: string;
@@ -137,6 +175,8 @@ const api: BuscaVagasBridge = {
 
   listGroqKeys: () => ipcRenderer.invoke(IPC_CHANNELS.GROQ_LIST_KEYS),
   addGroqKey: (input) => ipcRenderer.invoke(IPC_CHANNELS.GROQ_ADD_KEY, input),
+  addGroqKeysBatch: (items) => ipcRenderer.invoke(IPC_CHANNELS.GROQ_ADD_KEYS_BATCH, { items }),
+  updateGroqKeyMeta: (input) => ipcRenderer.invoke(IPC_CHANNELS.GROQ_UPDATE_KEY_META, input),
   validateGroqKey: (id) => ipcRenderer.invoke(IPC_CHANNELS.GROQ_VALIDATE_KEY, id),
   toggleGroqKey: (id, isActive) => ipcRenderer.invoke(IPC_CHANNELS.GROQ_TOGGLE_KEY, { id, isActive }),
   deleteGroqKey: (id) => ipcRenderer.invoke(IPC_CHANNELS.GROQ_DELETE_KEY, id),
@@ -145,6 +185,10 @@ const api: BuscaVagasBridge = {
   validateGroqModels: (input) => ipcRenderer.invoke(IPC_CHANNELS.GROQ_VALIDATE_MODELS, input),
   getGroqQuotas: () => ipcRenderer.invoke(IPC_CHANNELS.GROQ_GET_QUOTAS),
   getGroqUsage: () => ipcRenderer.invoke(IPC_CHANNELS.GROQ_GET_USAGE),
+  getGroqDashboard: () => ipcRenderer.invoke(IPC_CHANNELS.GROQ_GET_DASHBOARD),
+  listGroqModelLimits: () => ipcRenderer.invoke(IPC_CHANNELS.GROQ_LIST_MODEL_LIMITS),
+  saveGroqModelLimit: (input) => ipcRenderer.invoke(IPC_CHANNELS.GROQ_SAVE_MODEL_LIMIT, input),
+  deleteGroqModelLimit: (id) => ipcRenderer.invoke(IPC_CHANNELS.GROQ_DELETE_MODEL_LIMIT, id),
 
   listJobs: (filter) => ipcRenderer.invoke(IPC_CHANNELS.JOBS_LIST, filter),
   getJob: (id) => ipcRenderer.invoke(IPC_CHANNELS.JOBS_GET, id),

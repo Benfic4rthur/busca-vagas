@@ -161,6 +161,7 @@ export class ProfileService {
 
     const result = await this.groq.complete({
       taskName: 'structure_resume_profile',
+      taskType: 'resume_processing',
       complexity: 'standard',
       jsonMode: true,
       temperature: 0.1,

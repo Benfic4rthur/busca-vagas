@@ -52,6 +52,7 @@ export async function expandSearchTerms(
       const topSkills = profile.skills.slice(0, 8).join(', ');
       const res = await groq.complete({
         taskName: 'expand_search_queries',
+        taskType: 'routine',
         complexity: 'simple',
         jsonMode: true,
         temperature: 0.2,

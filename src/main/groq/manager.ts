@@ -1,20 +1,30 @@
 import type {
+  BatchGroqKeyItemInput,
+  BatchGroqKeyResult,
   GroqApiKeyRecord,
   GroqModelInfo,
+  GroqModelLimitConfig,
   GroqModelValidationItem,
+  GroqOrgCapacitySummary,
+  GroqOrgSource,
+  GroqPlanTier,
+  GroqQuotaDashboard,
   GroqQuotaState,
   GroqTaskComplexity,
+  GroqTaskType,
   GroqUsageSummary,
 } from '../../shared/types';
 import type { AppRepositories } from '../db/repositories';
+import { GroqClient, GroqHttpError, type GroqChatMessage } from './client';
 import {
-  GroqClient,
-  GroqHttpError,
-  type GroqChatMessage,
-  type GroqRateLimitDimension,
-  type GroqRateLimitHeaders,
-} from './client';
-import { classifyGroqModel, estimateTokens } from './modelCatalog';
+  classifyGroqModel,
+  estimateTokenBreakdown,
+  evaluateModelCapability,
+  getDefaultModelLimits,
+  GROQ_TASK_PROFILES,
+  inferTaskType,
+} from './modelCatalog';
+import { GroqQuotaTracker } from './quotaTracker';
 
 export class GroqQuotaExhaustedError extends Error {
   constructor(
@@ -26,29 +36,63 @@ export class GroqQuotaExhaustedError extends Error {
   }
 }
 
+export class GroqPaidCallsBlockedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'GroqPaidCallsBlockedError';
+  }
+}
+
 export interface GroqExecutionResult {
   content: string;
   modelUsed: string;
   keyId: string;
   orgGroup: string;
+  projectGroup: string;
+  taskType: GroqTaskType;
+  promptTokens: number;
+  completionTokens: number;
   totalTokens: number;
+  usedFallbackModel: boolean;
 }
 
+const MODEL_CATALOG_TTL_MS = 15 * 60_000;
+
 /**
- * Centralized Groq API & quota manager:
- * - Multiple API keys encrypted via SecretStore (Windows DPAPI)
- * - Organization-level quota tracking (Groq enforces TPM/TPD/RPM/RPD per organization + per model)
- * - Automatic rotation across healthy keys/orgs & fallback models
- * - Complexity-aware model routing (simple -> fast/economical, complex -> capable)
- * - Persisted usage & reset window detection for automatic task resumption
+ * Independent, reusable Groq API, Model Router & Quota Manager shared by all agents.
+ *
+ * Capabilities:
+ * - Batch & single API key management (encrypted via Windows DPAPI / SecretStore)
+ * - Organization & project grouping (shared org ceilings, auto-detection + manual grouping)
+ * - Full quota tracking (TPM, TPD, RPM, RPD, ITPM, OTPM) with pre-flight reservation & reconciliation
+ * - Confirmed HTTP header tracking vs local estimates, persisted across restarts
+ * - Intelligent task/complexity-aware model routing (GPT-OSS 20B / GPT-OSS 120B / Qwen 3.8 27B)
+ * - Strict paid-call blocking without explicit user authorization
+ * - Live API model validation & capability/context enforcement
  */
 export class GroqManager {
   private discoveredModelsCache: GroqModelInfo[] = [];
+  private lastCatalogRefreshMs = 0;
+  readonly quotaTracker: GroqQuotaTracker;
 
   constructor(
     private readonly repos: AppRepositories,
     private readonly client: GroqClient = new GroqClient()
-  ) {}
+  ) {
+    this.quotaTracker = new GroqQuotaTracker(repos);
+    this.hydrateCatalogFromDb();
+  }
+
+  private hydrateCatalogFromDb(): void {
+    const persisted = this.repos.listGroqModelCatalog();
+    if (persisted.length > 0) {
+      this.discoveredModelsCache = persisted;
+      const latestCheck = persisted
+        .map((m) => (m.lastCheckedAt ? Date.parse(m.lastCheckedAt) : 0))
+        .reduce((a, b) => Math.max(a, b), 0);
+      this.lastCatalogRefreshMs = Number.isFinite(latestCheck) ? latestCheck : 0;
+    }
+  }
 
   listKeys(): GroqApiKeyRecord[] {
     return this.repos.listGroqKeys();
@@ -57,9 +101,24 @@ export class GroqManager {
   async addAndValidateKey(
     label: string,
     orgGroup: string,
-    rawApiKey: string
+    rawApiKey: string,
+    options?: {
+      projectGroup?: string;
+      orgSource?: GroqOrgSource;
+      planTier?: GroqPlanTier;
+      allowPaidUsage?: boolean;
+    }
   ): Promise<{ key: GroqApiKeyRecord; models: GroqModelInfo[]; error: string | null }> {
-    const record = this.repos.addGroqKey(label, orgGroup, rawApiKey);
+    const trimmedOrg = orgGroup.trim();
+    const cleanedOrg = trimmedOrg || 'default';
+    const inferredOrgSource: GroqOrgSource =
+      options?.orgSource ?? (!trimmedOrg || cleanedOrg === 'default' ? 'auto' : 'manual');
+    const record = this.repos.addGroqKey(label, cleanedOrg, rawApiKey, {
+      projectGroup: options?.projectGroup?.trim() || 'default',
+      orgSource: inferredOrgSource,
+      planTier: options?.planTier ?? 'free',
+      allowPaidUsage: options?.allowPaidUsage ?? false,
+    });
     const validation = await this.validateKey(record.id);
     return {
       key: this.repos.getGroqKeyById(record.id)!,
@@ -68,25 +127,168 @@ export class GroqManager {
     };
   }
 
+  /**
+   * Batch registers and validates multiple Groq API keys (e.g. 12 test keys across 12 accounts)
+   * with bounded concurrency to avoid bursts or unnecessary calls.
+   */
+  async addKeysBatch(items: BatchGroqKeyItemInput[]): Promise<BatchGroqKeyResult> {
+    const results: BatchGroqKeyResult['results'] = [];
+    const concurrency = 4;
+
+    const processItem = async (item: BatchGroqKeyItemInput) => {
+      const label = item.label.trim();
+      const trimmedOrg = item.orgGroup.trim();
+      const orgGroup = trimmedOrg || 'default';
+      const projectGroup = item.projectGroup?.trim() || 'default';
+      const orgSource: GroqOrgSource =
+        item.orgSource ?? (!trimmedOrg || orgGroup === 'default' ? 'auto' : 'manual');
+      const rawKey = item.apiKey.trim();
+
+      if (!label || rawKey.length < 10) {
+        return {
+          label: label || '(sem nome)',
+          orgGroup,
+          projectGroup,
+          key: null,
+          valid: false,
+          modelsCount: 0,
+          error: 'Chave ou identificação inválida (mínimo 10 caracteres para a chave).',
+        };
+      }
+
+      try {
+        const res = await this.addAndValidateKey(label, orgGroup, rawKey, {
+          projectGroup,
+          orgSource,
+          planTier: item.planTier ?? 'free',
+          allowPaidUsage: item.allowPaidUsage ?? false,
+        });
+        return {
+          label: res.key.label,
+          orgGroup: res.key.orgGroup,
+          projectGroup: res.key.projectGroup,
+          key: res.key,
+          valid: res.key.isValid,
+          modelsCount: res.models.length,
+          error: res.error,
+        };
+      } catch (err) {
+        return {
+          label,
+          orgGroup,
+          projectGroup,
+          key: null,
+          valid: false,
+          modelsCount: 0,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    };
+
+    for (let i = 0; i < items.length; i += concurrency) {
+      const chunk = items.slice(i, i + concurrency);
+      const chunkResults = await Promise.all(chunk.map(processItem));
+      results.push(...chunkResults);
+    }
+
+    const addedCount = results.filter((r) => r.key !== null).length;
+    const validCount = results.filter((r) => r.valid).length;
+    const failedCount = results.length - validCount;
+
+    this.repos.addLog(
+      'info',
+      'groq',
+      `Cadastro em lote concluído: ${addedCount} adicionada(s), ${validCount} válida(s), ${failedCount} com falha.`
+    );
+
+    return { addedCount, validCount, failedCount, results };
+  }
+
+  updateKeyMeta(
+    keyId: string,
+    patch: {
+      label?: string;
+      orgGroup?: string;
+      projectGroup?: string;
+      planTier?: GroqPlanTier;
+      allowPaidUsage?: boolean;
+    }
+  ): GroqApiKeyRecord | null {
+    const updated = this.repos.updateGroqKeyMeta(keyId, {
+      ...patch,
+      orgSource: patch.orgGroup !== undefined ? 'manual' : undefined,
+    });
+    if (updated) {
+      this.repos.addLog(
+        'info',
+        'groq',
+        `Metadados da chave "${updated.label}" atualizados (org: ${updated.orgGroup}, projeto: ${updated.projectGroup}, plano: ${updated.planTier}).`
+      );
+    }
+    return updated;
+  }
+
+  private applyDetectedIdentity(
+    keyId: string,
+    identity: { organizationId: string | null; projectId: string | null }
+  ): GroqApiKeyRecord | null {
+    const current = this.repos.getGroqKeyById(keyId);
+    if (!current) return null;
+
+    const patch: {
+      orgGroup?: string;
+      projectGroup?: string;
+      orgSource?: GroqOrgSource;
+    } = {};
+
+    if (
+      identity.organizationId &&
+      (current.orgSource === 'auto' || current.orgGroup === 'default')
+    ) {
+      patch.orgGroup = identity.organizationId;
+      patch.orgSource = 'auto';
+    }
+
+    if (
+      identity.projectId &&
+      (current.projectGroup === 'default' || current.orgSource === 'auto')
+    ) {
+      patch.projectGroup = identity.projectId;
+    }
+
+    if (Object.keys(patch).length > 0) {
+      return this.repos.updateGroqKeyMeta(keyId, patch);
+    }
+    return current;
+  }
+
   async validateKey(
     keyId: string
   ): Promise<{ valid: boolean; models: GroqModelInfo[]; error: string | null }> {
+    const keyRecord = this.repos.getGroqKeyById(keyId);
     const rawKey = this.repos.getDecryptedGroqKey(keyId);
-    if (!rawKey) {
+    if (!rawKey || !keyRecord) {
       return { valid: false, models: [], error: 'Chave não encontrada ou indisponível.' };
     }
 
     try {
-      const models = await this.client.listModels(rawKey);
-      const ids = models.map((m) => m.id);
+      const fetchRes = await this.client.listModelsWithMetadata(rawKey);
+      const ids = fetchRes.chatModels.map((m) => m.id);
       this.repos.updateGroqKeyValidation(keyId, true, ids, null);
-      this.mergeDiscoveredModels(models);
-      this.repos.addLog('info', 'groq', `Chave validada com sucesso (${models.length} modelos disponíveis).`);
-      return { valid: true, models, error: null };
+      this.applyDetectedIdentity(keyId, fetchRes.identity);
+
+      this.mergeDiscoveredModels(fetchRes.allModels);
+      this.lastCatalogRefreshMs = this.repos.now().getTime();
+      this.repos.addLog(
+        'info',
+        'groq',
+        `Chave "${keyRecord.label}" validada com sucesso (${fetchRes.chatModels.length} modelos ativos disponíveis).`
+      );
+      return { valid: true, models: fetchRes.chatModels, error: null };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       this.repos.updateGroqKeyValidation(keyId, false, [], message);
-      this.repos.addLog('warn', 'groq', `Falha na validação da chave: ${message}`);
+      this.repos.addLog('warn', 'groq', `Falha na validação da chave "${keyRecord.label}": ${message}`);
       return { valid: false, models: [], error: message };
     }
   }
@@ -104,11 +306,30 @@ export class GroqManager {
     for (const m of this.discoveredModelsCache) map.set(m.id, m);
     for (const m of models) map.set(m.id, m);
     this.discoveredModelsCache = Array.from(map.values()).sort((a, b) => a.id.localeCompare(b.id));
+    if (models.length > 0) {
+      this.repos.upsertGroqModelCatalog(models);
+    }
+  }
+
+  private getModelInfo(modelId: string): GroqModelInfo {
+    const cached = this.discoveredModelsCache.find((m) => m.id === modelId);
+    if (cached) {
+      return {
+        ...cached,
+        defaultLimits: cached.defaultLimits ?? getDefaultModelLimits(modelId),
+      };
+    }
+    return classifyGroqModel(modelId);
   }
 
   listAvailableModels(): GroqModelInfo[] {
     if (this.discoveredModelsCache.length > 0) {
-      return this.discoveredModelsCache;
+      return this.discoveredModelsCache
+        .filter((m) => m.active)
+        .map((m) => ({
+          ...m,
+          defaultLimits: m.defaultLimits ?? getDefaultModelLimits(m.id),
+        }));
     }
     const keys = this.repos.listGroqKeys();
     const ids = new Set<string>();
@@ -116,12 +337,14 @@ export class GroqManager {
       for (const m of k.availableModels) ids.add(m);
     }
     if (ids.size === 0) {
-      // Known official Groq chat models before first validation
+      // Baseline catalog before first live API validation
       return [
+        classifyGroqModel('openai/gpt-oss-20b'),
+        classifyGroqModel('openai/gpt-oss-120b'),
+        classifyGroqModel('qwen/qwen3.8-27b'),
+        classifyGroqModel('qwen/qwen3-32b'),
         classifyGroqModel('llama-3.1-8b-instant'),
         classifyGroqModel('llama-3.3-70b-versatile'),
-        classifyGroqModel('qwen/qwen3-32b'),
-        classifyGroqModel('gemma2-9b-it'),
       ];
     }
     return Array.from(ids)
@@ -129,25 +352,47 @@ export class GroqManager {
       .sort((a, b) => a.id.localeCompare(b.id));
   }
 
-  async refreshAllModels(): Promise<GroqModelInfo[]> {
-    const keys = this.repos.listGroqKeys().filter((k) => k.isActive);
-    for (const k of keys) {
+  /**
+   * Refreshes model availability across active keys, skipping redundant remote calls
+   * when cache is fresh (unless force = true).
+   */
+  async refreshAllModels(force = false): Promise<GroqModelInfo[]> {
+    const nowMs = this.repos.now().getTime();
+    const activeKeys = this.repos.listGroqKeys().filter((k) => k.isActive);
+
+    if (!force && activeKeys.length > 0) {
+      const allFresh = activeKeys.every(
+        (k) => k.lastValidatedAt && nowMs - Date.parse(k.lastValidatedAt) < MODEL_CATALOG_TTL_MS
+      );
+      if (allFresh && this.discoveredModelsCache.length > 0) {
+        return this.listAvailableModels();
+      }
+    }
+
+    for (const k of activeKeys) {
+      const isFresh =
+        !force && k.lastValidatedAt && nowMs - Date.parse(k.lastValidatedAt) < MODEL_CATALOG_TTL_MS;
+      if (isFresh) continue;
       await this.validateKey(k.id);
     }
     return this.listAvailableModels();
   }
 
   /**
-   * Validates configured primary + fallback models against active Groq API keys.
+   * Validates configured primary, alternative, fallback, and per-task override models
+   * directly against active Groq API keys, flagging deactivated or unavailable IDs.
    */
   async validateConfiguredModels(
     modelIds?: string[],
     refreshRemote = true
   ): Promise<GroqModelValidationItem[]> {
     if (refreshRemote) {
-      await this.refreshAllModels();
+      await this.refreshAllModels(true);
     }
     const settings = this.repos.getSettings();
+    const overrideModels = Object.values(settings.taskModelOverrides ?? {}).filter(
+      (m): m is string => Boolean(m && m.trim())
+    );
     const targets = Array.from(
       new Set(
         (modelIds && modelIds.length > 0
@@ -156,7 +401,9 @@ export class GroqManager {
               settings.modelSimple,
               settings.modelStandard,
               settings.modelComplex,
+              settings.preferredAlternativeModel,
               ...settings.fallbackModels,
+              ...overrideModels,
             ]
         )
           .map((m) => m.trim())
@@ -165,21 +412,58 @@ export class GroqManager {
     );
 
     const activeValidKeys = this.repos.listGroqKeys().filter((k) => k.isActive && k.isValid);
+    const allCatalogById = new Map(this.discoveredModelsCache.map((m) => [m.id, m]));
+
     if (activeValidKeys.length === 0) {
-      return targets.map((modelId) => ({
-        modelId,
-        available: false,
-        supportedKeyLabels: [],
-        reason: 'Nenhuma chave Groq ativa e validada para confirmar disponibilidade na API.',
-      }));
+      return targets.map((modelId) => {
+        const info = allCatalogById.get(modelId) ?? classifyGroqModel(modelId);
+        return {
+          modelId,
+          available: false,
+          active: info.active,
+          contextWindow: info.contextWindow,
+          tier: info.tier,
+          isPaid: Boolean(info.isPaid),
+          supportedKeyLabels: [],
+          supportedOrgGroups: [],
+          reason: 'Nenhuma chave Groq ativa e validada para confirmar disponibilidade na API.',
+        };
+      });
     }
 
     return targets.map((modelId) => {
       const supported = activeValidKeys.filter((k) => k.availableModels.includes(modelId));
+      const catalogEntry = allCatalogById.get(modelId);
+      const info = catalogEntry ?? classifyGroqModel(modelId);
+      const limits = this.quotaTracker.resolveLimits('', modelId);
+      const isPaid = Boolean(info.isPaid || limits.isPaidModel);
+
+      if (catalogEntry && !catalogEntry.active) {
+        return {
+          modelId,
+          available: false,
+          active: false,
+          contextWindow: info.contextWindow,
+          tier: info.tier,
+          isPaid,
+          supportedKeyLabels: [],
+          supportedOrgGroups: [],
+          reason:
+            catalogEntry.unavailableReason ??
+            'Modelo marcado como inativo/desativado pela API Groq.',
+        };
+      }
+
+      const supportedOrgs = Array.from(new Set(supported.map((k) => k.orgGroup)));
       return {
         modelId,
         available: supported.length > 0,
+        active: supported.length > 0 ? info.active : false,
+        contextWindow: info.contextWindow,
+        tier: info.tier,
+        isPaid,
         supportedKeyLabels: supported.map((k) => k.label),
+        supportedOrgGroups: supportedOrgs,
         reason:
           supported.length > 0
             ? null
@@ -188,197 +472,379 @@ export class GroqManager {
     });
   }
 
+  // ---- MODEL LIMITS CONFIGURATION ----
+  listModelLimits(): GroqModelLimitConfig[] {
+    return this.repos.listGroqModelLimits();
+  }
+
+  saveModelLimit(input: {
+    orgGroup?: string | null;
+    projectGroup?: string | null;
+    modelId: string;
+    tpm: number | null;
+    tpd: number | null;
+    rpm: number | null;
+    rpd: number | null;
+    itpm?: number | null;
+    otpm?: number | null;
+    isPaidModel?: boolean;
+  }): GroqModelLimitConfig {
+    const saved = this.repos.upsertGroqModelLimit(input);
+    this.repos.addLog(
+      'info',
+      'groq',
+      `Limites do modelo "${saved.modelId}" atualizados (${saved.scopeKey}): TPM=${saved.tpm ?? 'auto'}, TPD=${saved.tpd ?? 'auto'}, RPM=${saved.rpm ?? 'auto'}, RPD=${saved.rpd ?? 'auto'}.`
+    );
+    return saved;
+  }
+
+  deleteModelLimit(id: string): void {
+    this.repos.deleteGroqModelLimit(id);
+  }
+
+  // ---- QUOTAS & CONSOLIDATED DASHBOARD ----
   listQuotas(): GroqQuotaState[] {
-    return this.repos.listGroqQuotas();
+    const settings = this.repos.getSettings();
+    const trackedModels = Array.from(
+      new Set(
+        [
+          settings.modelSimple,
+          settings.modelStandard,
+          settings.modelComplex,
+          settings.preferredAlternativeModel,
+        ].filter(Boolean)
+      )
+    );
+    return this.quotaTracker.listAllEffectiveQuotas(trackedModels);
   }
 
   getUsageSummary(): GroqUsageSummary {
     return this.repos.getGroqUsageSummary();
   }
 
-  hasAnyConfiguredKey(): boolean {
-    return this.repos.listGroqKeys().some((k) => k.isActive && k.isValid);
+  /**
+   * Builds the consolidated organization-level and project-level quota dashboard without duplicating
+   * shared quotas when multiple API keys belong to the same Groq organization.
+   */
+  getQuotaDashboard(): GroqQuotaDashboard {
+    const keys = this.repos.listGroqKeys();
+    const settings = this.repos.getSettings();
+    const trackedModels = Array.from(
+      new Set(
+        [
+          settings.modelSimple,
+          settings.modelStandard,
+          settings.modelComplex,
+          settings.preferredAlternativeModel,
+        ].filter(Boolean)
+      )
+    );
+    const allQuotas = this.quotaTracker.listAllEffectiveQuotas(trackedModels);
+    const usage = this.repos.getGroqUsageSummary();
+    const nowMs = this.repos.now().getTime();
+
+    const byOrgMap = new Map<string, GroqApiKeyRecord[]>();
+    for (const k of keys) {
+      const list = byOrgMap.get(k.orgGroup) ?? [];
+      list.push(k);
+      byOrgMap.set(k.orgGroup, list);
+    }
+
+    const organizations: GroqOrgCapacitySummary[] = Array.from(byOrgMap.entries())
+      .map(([orgGroup, orgKeys]) => {
+        const projects = Array.from(new Set(orgKeys.map((k) => k.projectGroup || 'default')));
+        const activeValid = orgKeys.filter((k) => k.isActive && k.isValid);
+        const planTier: GroqPlanTier = orgKeys.some((k) => k.planTier === 'paid') ? 'paid' : 'free';
+        const orgSource: GroqOrgSource = orgKeys.some((k) => k.orgSource === 'auto')
+          ? 'auto'
+          : 'manual';
+        const orgQuotas = allQuotas.filter((q) => q.orgGroup === orgGroup);
+        const projectQuotas = this.quotaTracker.listProjectQuotas(orgGroup, trackedModels);
+
+        return {
+          orgGroup,
+          keyCount: orgKeys.length,
+          activeValidKeyCount: activeValid.length,
+          projects,
+          planTier,
+          orgSource,
+          quotas: orgQuotas,
+          projectQuotas,
+        };
+      })
+      .sort((a, b) => a.orgGroup.localeCompare(b.orgGroup));
+
+    // Compute nextRecoveryAt using ONLY blocked dimensions and ONLY eligible (key, model) alternatives
+    // applying the exact same eligibility criteria as dispatch (active, valid, billing-authorized,
+    // model confirmed on credential, model active in catalog, and paid-model authorization).
+    let earliestRecoveryMs: number | null = null;
+    const eligibleKeys = keys.filter(
+      (k) => k.isActive && k.isValid && this.isKeyAuthorizedForBilling(k, settings.allowPaidCalls)
+    );
+
+    for (const org of organizations) {
+      for (const pq of org.projectQuotas) {
+        if (!pq.recoveryAt) continue;
+        const hasEligibleCredentialForModel = eligibleKeys.some(
+          (k) =>
+            k.orgGroup === pq.orgGroup &&
+            (k.projectGroup || 'default') === pq.projectGroup &&
+            this.isKeyModelEligible(k, pq.modelId, settings.allowPaidCalls)
+        );
+        if (!hasEligibleCredentialForModel) continue;
+
+        const ms = Date.parse(pq.recoveryAt);
+        if (Number.isFinite(ms) && ms > nowMs) {
+          earliestRecoveryMs =
+            earliestRecoveryMs === null ? ms : Math.min(earliestRecoveryMs, ms);
+        }
+      }
+    }
+
+    return {
+      totalKeys: keys.length,
+      activeValidKeys: keys.filter((k) => k.isActive && k.isValid).length,
+      distinctOrganizations: organizations.length,
+      activeDistinctOrganizations: organizations.filter((o) => o.activeValidKeyCount > 0).length,
+      paidCallsAllowed: settings.allowPaidCalls,
+      nextRecoveryAt: earliestRecoveryMs ? new Date(earliestRecoveryMs).toISOString() : null,
+      organizations,
+      usage,
+    };
   }
 
-  private buildCandidateModels(complexity: GroqTaskComplexity): string[] {
+  hasAnyConfiguredKey(): boolean {
     const settings = this.repos.getSettings();
-    const primary =
-      complexity === 'simple'
+    return this.repos
+      .listGroqKeys()
+      .some((k) => k.isActive && k.isValid && this.isKeyAuthorizedForBilling(k, settings.allowPaidCalls));
+  }
+
+  private isKeyAuthorizedForBilling(key: GroqApiKeyRecord, allowPaidCalls: boolean): boolean {
+    if (key.planTier === 'free') return true;
+    return allowPaidCalls && key.allowPaidUsage;
+  }
+
+  /**
+   * Shared eligibility check used identically by both request dispatch and dashboard recovery calculations.
+   */
+  private isKeyModelEligible(
+    key: GroqApiKeyRecord,
+    modelId: string,
+    allowPaidCalls: boolean
+  ): boolean {
+    if (!key.isActive || !key.isValid) return false;
+    if (!this.isKeyAuthorizedForBilling(key, allowPaidCalls)) return false;
+    if (key.availableModels.length === 0 || !key.availableModels.includes(modelId)) return false;
+    const modelInfo = this.getModelInfo(modelId);
+    if (!modelInfo.active) return false;
+    const limits = this.quotaTracker.resolveLimits(key.orgGroup, modelId, key.projectGroup);
+    if ((modelInfo.isPaid || limits.isPaidModel) && !allowPaidCalls) return false;
+    return true;
+  }
+
+  private buildCandidateModels(
+    taskType: GroqTaskType,
+    complexity: GroqTaskComplexity,
+    preferredModel?: string
+  ): { primaryModel: string; candidates: string[] } {
+    const settings = this.repos.getSettings();
+    const profile = GROQ_TASK_PROFILES[taskType];
+
+    const overrideModel = settings.taskModelOverrides?.[taskType]?.trim();
+    const slotModel = settings.autoModelSelection
+      ? settings[profile.settingSlot]
+      : complexity === 'simple'
         ? settings.modelSimple
         : complexity === 'complex'
           ? settings.modelComplex
           : settings.modelStandard;
 
-    const list = [primary, ...settings.fallbackModels];
-    return Array.from(new Set(list.filter(Boolean)));
+    const primaryModel = preferredModel?.trim() || overrideModel || slotModel;
+
+    if (!settings.autoFallbackEnabled) {
+      return { primaryModel, candidates: [primaryModel].filter(Boolean) };
+    }
+
+    const ordered = [
+      primaryModel,
+      settings.preferredAlternativeModel?.trim(),
+      ...settings.fallbackModels,
+    ].filter((m): m is string => Boolean(m && m.trim()));
+
+    return {
+      primaryModel,
+      candidates: Array.from(new Set(ordered)),
+    };
   }
 
-  private getQuotaFor(orgGroup: string, modelId: string): GroqQuotaState | null {
-    return (
-      this.repos
-        .listGroqQuotas()
-        .find((q) => q.orgGroup === orgGroup && q.modelId === modelId) ?? null
-    );
-  }
-
-  private isCandidateAvailable(
-    orgGroup: string,
-    modelId: string,
-    estimatedTokens: number,
-    nowMs: number
-  ): { available: boolean; waitUntilMs: number | null } {
-    const q = this.getQuotaFor(orgGroup, modelId);
-    if (!q) return { available: true, waitUntilMs: null };
-
-    if (q.cooldownUntil) {
-      const cd = Date.parse(q.cooldownUntil);
-      if (Number.isFinite(cd) && cd > nowMs) {
-        return { available: false, waitUntilMs: cd };
-      }
-    }
-
-    if (q.remainingRequests !== null && q.remainingRequests <= 0) {
-      const resetAt = q.resetRequestsAt ? Date.parse(q.resetRequestsAt) : nowMs + 60_000;
-      if (Number.isFinite(resetAt) && resetAt > nowMs) {
-        return { available: false, waitUntilMs: resetAt };
-      }
-    }
-
-    if (q.remainingTokens !== null && q.remainingTokens < estimatedTokens) {
-      const resetAt = q.resetTokensAt ? Date.parse(q.resetTokensAt) : nowMs + 60_000;
-      if (Number.isFinite(resetAt) && resetAt > nowMs) {
-        return { available: false, waitUntilMs: resetAt };
-      }
-    }
-
-    return { available: true, waitUntilMs: null };
-  }
-
-  private persistRateLimits(
-    orgGroup: string,
-    modelId: string,
-    headers: GroqRateLimitHeaders,
-    isRateLimitError: boolean,
-    dimension: GroqRateLimitDimension = 'unknown'
-  ): string | null {
-    const now = Date.now();
-    const resetReqAt =
-      headers.resetRequestsSeconds !== null
-        ? new Date(now + headers.resetRequestsSeconds * 1000).toISOString()
-        : null;
-    const resetTokAt =
-      headers.resetTokensSeconds !== null
-        ? new Date(now + headers.resetTokensSeconds * 1000).toISOString()
-        : null;
-
-    let remainingRequests = headers.remainingRequests;
-    let remainingTokens = headers.remainingTokens;
-
-    if (isRateLimitError) {
-      // Respect exact Groq headers; only infer 0 on the specific dimension hit when header is absent
-      if ((dimension === 'requests' || dimension === 'both') && remainingRequests === null) {
-        remainingRequests = 0;
-      }
-      if ((dimension === 'tokens' || dimension === 'both') && remainingTokens === null) {
-        remainingTokens = 0;
-      }
-    }
-
-    let cooldownUntil: string | null = null;
-    if (isRateLimitError) {
-      let waitSec: number | null = headers.retryAfterSeconds;
-      if (waitSec === null) {
-        if (dimension === 'tokens') {
-          waitSec = headers.resetTokensSeconds ?? headers.resetRequestsSeconds;
-        } else if (dimension === 'requests') {
-          waitSec = headers.resetRequestsSeconds ?? headers.resetTokensSeconds;
-        } else {
-          waitSec = headers.resetTokensSeconds ?? headers.resetRequestsSeconds;
-        }
-      }
-      cooldownUntil = new Date(now + Math.max(5, waitSec ?? 60) * 1000).toISOString();
-    }
-
-    this.repos.upsertGroqQuota({
-      orgGroup,
-      modelId,
-      limitRequests: headers.limitRequests,
-      remainingRequests,
-      resetRequestsAt: resetReqAt,
-      limitTokens: headers.limitTokens,
-      remainingTokens,
-      resetTokensAt: resetTokAt,
-      cooldownUntil,
-      updatedAt: new Date(now).toISOString(),
-    });
-
-    return cooldownUntil;
+  private markModelUnavailableForKey(key: GroqApiKeyRecord, modelId: string, reason: string): void {
+    const remaining = key.availableModels.filter((m) => m !== modelId);
+    this.repos.updateGroqKeyValidation(key.id, key.isValid, remaining, null);
+    const info = this.getModelInfo(modelId);
+    this.mergeDiscoveredModels([
+      {
+        ...info,
+        active: false,
+        unavailableReason: reason,
+        lastCheckedAt: this.repos.now().toISOString(),
+      },
+    ]);
   }
 
   /**
-   * Executes a chat completion respecting per-task token caps, org-level quotas,
-   * automatic key rotation, and model fallback.
-   * Throws GroqQuotaExhaustedError with an exact resume timestamp when all pairs are depleted.
+   * Executes a chat completion with intelligent model selection, organization-level quota control,
+   * pre-flight token reservation & reconciliation, strict paid-call prevention, and automatic failover.
    */
   async complete(params: {
     taskName: string;
     complexity: GroqTaskComplexity;
+    taskType?: GroqTaskType;
+    preferredModel?: string;
+    minCapability?: GroqTaskComplexity;
     messages: GroqChatMessage[];
     temperature?: number;
     maxTokens?: number;
     jsonMode?: boolean;
   }): Promise<GroqExecutionResult> {
     const settings = this.repos.getSettings();
-    const promptConcat = params.messages.map((m) => m.content).join('\n');
-    const estimated = estimateTokens(promptConcat, params.maxTokens ?? 1000);
+    const taskType = inferTaskType(params.taskName, params.complexity, params.taskType);
+    const taskProfile = GROQ_TASK_PROFILES[taskType];
+    const minCapability = params.minCapability ?? taskProfile.minCapability;
 
-    if (estimated > settings.maxTokensPerTask) {
+    const promptConcat = params.messages.map((m) => m.content).join('\n');
+    const estimate = estimateTokenBreakdown(promptConcat, params.maxTokens ?? 1000);
+
+    if (estimate.totalTokens > settings.maxTokensPerTask) {
       throw new Error(
-        `Consumo estimado (${estimated} tokens) excede o limite configurado por tarefa (${settings.maxTokensPerTask} tokens).`
+        `Consumo estimado (${estimate.totalTokens} tokens) excede o limite configurado por tarefa (${settings.maxTokensPerTask} tokens).`
       );
     }
 
-    const activeKeys = this.repos
-      .listGroqKeys()
-      .filter((k) => k.isActive && k.isValid);
-
-    if (activeKeys.length === 0) {
-      throw new Error('Nenhuma chave Groq ativa e validada. Cadastre e valide uma chave em APIs & Modelos.');
+    const allActiveValidKeys = this.repos.listGroqKeys().filter((k) => k.isActive && k.isValid);
+    if (allActiveValidKeys.length === 0) {
+      throw new Error(
+        'Nenhuma chave Groq ativa e validada. Cadastre e valide ao menos uma chave em APIs & Modelos.'
+      );
     }
 
-    const candidateModels = this.buildCandidateModels(params.complexity);
-    const nowMs = Date.now();
+    const authorizedKeys = allActiveValidKeys.filter((k) =>
+      this.isKeyAuthorizedForBilling(k, settings.allowPaidCalls)
+    );
+    if (authorizedKeys.length === 0) {
+      throw new GroqPaidCallsBlockedError(
+        'Chamadas pagas estão bloqueadas nas configurações e todas as chaves ativas pertencem a planos pagos. Autorize explicitamente em APIs & Modelos ou cadastre chaves gratuitas.'
+      );
+    }
+
+    const { primaryModel, candidates } = this.buildCandidateModels(
+      taskType,
+      params.complexity,
+      params.preferredModel
+    );
+
     let earliestResumeMs: number | null = null;
     let lastNonQuotaError: string | null = null;
+    let blockedByPaidPolicy = false;
+    let skippedInadequateReasons: string[] = [];
 
-    // Track org+model pairs that hit organization-level rate limits (429) in this call.
-    // Individual key auth failures (401/403) must NOT block other healthy keys in the same orgGroup.
-    const rateLimitedOrgModel = new Set<string>();
+    // Track (org, project, model) pairs already evaluated/blocked in this call so we never
+    // discard sibling projects of the same org when computing individual recovery times,
+    // and track org+model pairs that already hit a live HTTP 429 so we never fire redundant HTTP calls.
+    // Individual key auth failures (401/403) must NOT block sibling keys in the same orgGroup.
+    const httpRateLimitedOrgModel = new Set<string>();
+    const evaluatedBlockedProjectModel = new Set<string>();
+    const billingBlockedOrgs = new Set<string>();
 
-    for (const modelId of candidateModels) {
-      for (const key of activeKeys) {
-        if (key.availableModels.length > 0 && !key.availableModels.includes(modelId)) {
+    for (const modelId of candidates) {
+      const modelInfo = this.getModelInfo(modelId);
+      const isPrimary = modelId === primaryModel;
+
+      // Never auto-select an inadequate alternative model (insufficient tier or context window or deactivated)
+      // For the primary model explicitly requested, still enforce context window & active status.
+      const effectiveMinCapability: GroqTaskComplexity = isPrimary
+        ? settings.autoModelSelection
+          ? minCapability
+          : 'simple'
+        : minCapability;
+
+      const capCheck = evaluateModelCapability(modelInfo, estimate.totalTokens, effectiveMinCapability);
+      if (!capCheck.adequate) {
+        skippedInadequateReasons.push(`${modelId}: ${capCheck.reason}`);
+        continue;
+      }
+
+      // Filter keys that actually confirmed this model via /models (prevents calling unavailable models like unconfirmed Qwen)
+      const supportingKeys = authorizedKeys.filter(
+        (k) => k.availableModels.length > 0 && k.availableModels.includes(modelId)
+      );
+      if (supportingKeys.length === 0) {
+        continue;
+      }
+
+      // Check paid-model policy per org/project/global limit config
+      const eligibleKeys = supportingKeys.filter((k) => {
+        if (billingBlockedOrgs.has(k.orgGroup)) {
+          blockedByPaidPolicy = true;
+          return false;
+        }
+        if (!this.isKeyModelEligible(k, modelId, settings.allowPaidCalls)) {
+          blockedByPaidPolicy = true;
+          return false;
+        }
+        return true;
+      });
+      if (eligibleKeys.length === 0) {
+        continue;
+      }
+
+      // Rank candidate keys by organization + project headroom so load spreads naturally across distinct orgs/projects
+      const rankedKeys = [...eligibleKeys].sort((a, b) => {
+        const scoreA = this.quotaTracker.computeHeadroomScore(a.orgGroup, modelId, a.projectGroup);
+        const scoreB = this.quotaTracker.computeHeadroomScore(b.orgGroup, modelId, b.projectGroup);
+        return scoreB - scoreA;
+      });
+
+      for (const key of rankedKeys) {
+        if (billingBlockedOrgs.has(key.orgGroup)) continue;
+        const orgPairKey = `${key.orgGroup}::${modelId}`;
+        const projPairKey = `${key.orgGroup}::${key.projectGroup}::${modelId}`;
+        if (evaluatedBlockedProjectModel.has(projPairKey)) {
           continue;
         }
 
-        const pairKey = `${key.orgGroup}::${modelId}`;
-        if (rateLimitedOrgModel.has(pairKey)) continue;
+        const reservation = this.quotaTracker.tryReserve({
+          orgGroup: key.orgGroup,
+          projectGroup: key.projectGroup,
+          modelId,
+          estimate,
+        });
 
-        const avail = this.isCandidateAvailable(key.orgGroup, modelId, estimated, nowMs);
-        if (!avail.available) {
-          rateLimitedOrgModel.add(pairKey);
-          if (avail.waitUntilMs !== null) {
+        if (!reservation.reserved || !reservation.reservationId) {
+          evaluatedBlockedProjectModel.add(projPairKey);
+          if (reservation.waitUntilMs !== null) {
             earliestResumeMs =
               earliestResumeMs === null
-                ? avail.waitUntilMs
-                : Math.min(earliestResumeMs, avail.waitUntilMs);
+                ? reservation.waitUntilMs
+                : Math.min(earliestResumeMs, reservation.waitUntilMs);
           }
           continue;
         }
 
-        const rawKey = this.repos.getDecryptedGroqKey(key.id);
-        if (!rawKey) continue;
+        // Safety guard: never fire a second live HTTP call to an org+model that already returned 429 in this turn
+        if (httpRateLimitedOrgModel.has(orgPairKey)) {
+          this.quotaTracker.releaseReservation(reservation.reservationId);
+          evaluatedBlockedProjectModel.add(projPairKey);
+          continue;
+        }
 
+        const rawKey = this.repos.getDecryptedGroqKey(key.id);
+        if (!rawKey) {
+          this.quotaTracker.releaseReservation(reservation.reservationId);
+          continue;
+        }
+
+        let reconciled = false;
         try {
           const response = await this.client.chatCompletion({
             apiKey: rawKey,
@@ -389,63 +855,107 @@ export class GroqManager {
             jsonMode: params.jsonMode,
           });
 
-          this.persistRateLimits(key.orgGroup, modelId, response.rateLimits, false);
-          this.repos.recordGroqUsage({
-            keyId: key.id,
-            orgGroup: key.orgGroup,
+          const updatedKey = this.applyDetectedIdentity(key.id, response.identity) ?? key;
+
+          this.quotaTracker.reconcileSuccess({
+            reservationId: reservation.reservationId,
+            keyId: updatedKey.id,
+            orgGroup: updatedKey.orgGroup,
+            projectGroup: updatedKey.projectGroup,
             modelId,
             taskName: params.taskName,
+            taskType,
             promptTokens: response.promptTokens,
             completionTokens: response.completionTokens,
             totalTokens: response.totalTokens,
             statusCode: response.statusCode,
+            headers: response.rateLimits,
           });
+          reconciled = true;
 
           return {
             content: response.content,
             modelUsed: modelId,
-            keyId: key.id,
-            orgGroup: key.orgGroup,
+            keyId: updatedKey.id,
+            orgGroup: updatedKey.orgGroup,
+            projectGroup: updatedKey.projectGroup,
+            taskType,
+            promptTokens: response.promptTokens,
+            completionTokens: response.completionTokens,
             totalTokens: response.totalTokens,
+            usedFallbackModel: modelId !== primaryModel,
           };
         } catch (err) {
           if (err instanceof GroqHttpError) {
+            if (err.isRateLimit) {
+              httpRateLimitedOrgModel.add(orgPairKey);
+              evaluatedBlockedProjectModel.add(projPairKey);
+              const recoveryIso = this.quotaTracker.reconcileRateLimitError({
+                reservationId: reservation.reservationId,
+                keyId: key.id,
+                orgGroup: key.orgGroup,
+                projectGroup: key.projectGroup,
+                modelId,
+                taskName: params.taskName,
+                taskType,
+                statusCode: err.statusCode,
+                headers: err.rateLimits,
+                dimension: err.rateLimitDimension,
+              });
+              reconciled = true;
+              const recMs = Date.parse(recoveryIso);
+              if (Number.isFinite(recMs)) {
+                earliestResumeMs =
+                  earliestResumeMs === null ? recMs : Math.min(earliestResumeMs, recMs);
+              }
+              this.repos.addLog(
+                'warn',
+                'groq',
+                `Rate limit (${err.rateLimitDimension}) na org "${key.orgGroup}" / modelo "${modelId}". Alternando para próxima opção disponível.`,
+                { details: { recoveryAt: recoveryIso, dimension: err.rateLimitDimension } }
+              );
+              continue;
+            }
+
+            this.quotaTracker.releaseReservation(reservation.reservationId);
+            reconciled = true;
+
             this.repos.recordGroqUsage({
               keyId: key.id,
               orgGroup: key.orgGroup,
+              projectGroup: key.projectGroup,
               modelId,
               taskName: params.taskName,
+              taskType,
               promptTokens: 0,
               completionTokens: 0,
               totalTokens: 0,
               statusCode: err.statusCode,
             });
 
-            if (err.isRateLimit) {
-              rateLimitedOrgModel.add(pairKey);
-              const cd = this.persistRateLimits(
-                key.orgGroup,
-                modelId,
-                err.rateLimits,
-                true,
-                err.rateLimitDimension
-              );
-              if (cd) {
-                const cdMs = Date.parse(cd);
-                earliestResumeMs =
-                  earliestResumeMs === null ? cdMs : Math.min(earliestResumeMs, cdMs);
-              }
+            if (err.isBillingOrPaidError) {
+              blockedByPaidPolicy = true;
+              billingBlockedOrgs.add(key.orgGroup);
+              evaluatedBlockedProjectModel.add(projPairKey);
               this.repos.addLog(
                 'warn',
                 'groq',
-                `Rate limit (${err.rateLimitDimension}) atingido na org "${key.orgGroup}" / modelo "${modelId}". Tentando alternativa.`,
-                { details: { cooldownUntil: cd, dimension: err.rateLimitDimension } }
+                `Chamada bloqueada por política de cobrança/plano pago na org "${key.orgGroup}" (${err.rawErrorCode ?? err.statusCode}). Nenhuma ação paga será executada sem autorização.`
+              );
+              continue;
+            }
+
+            if (err.isModelUnavailableError) {
+              this.markModelUnavailableForKey(key, modelId, err.message);
+              this.repos.addLog(
+                'warn',
+                'groq',
+                `Modelo "${modelId}" indisponível/desativado na chave "${key.label}". Removido da seleção automática.`
               );
               continue;
             }
 
             if (err.isAuthError) {
-              // Individual key failed authentication: invalidate only this key and allow failover to sibling keys in the same orgGroup
               this.repos.updateGroqKeyValidation(key.id, false, key.availableModels, err.message);
               this.repos.addLog(
                 'error',
@@ -461,6 +971,10 @@ export class GroqManager {
           }
 
           lastNonQuotaError = err instanceof Error ? err.message : String(err);
+        } finally {
+          if (!reconciled) {
+            this.quotaTracker.releaseReservation(reservation.reservationId);
+          }
         }
       }
     }
@@ -473,8 +987,21 @@ export class GroqManager {
       );
     }
 
+    if (blockedByPaidPolicy) {
+      throw new GroqPaidCallsBlockedError(
+        'Os modelos ou credenciais elegíveis exigem chamadas pagas, que estão bloqueadas nas configurações. Autorize explicitamente em APIs & Modelos se desejar usá-los.'
+      );
+    }
+
+    if (skippedInadequateReasons.length > 0 && !lastNonQuotaError) {
+      throw new Error(
+        `Nenhum modelo disponível atende aos requisitos de capacidade/contexto da tarefa (${skippedInadequateReasons.join('; ')}).`
+      );
+    }
+
     throw new Error(
-      lastNonQuotaError ?? 'Não foi possível concluir a requisição na API do Groq.'
+      lastNonQuotaError ??
+        `Nenhum dos modelos configurados (${candidates.join(', ')}) está disponível nas chaves Groq ativas.`
     );
   }
 }

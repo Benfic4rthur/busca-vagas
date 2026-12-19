@@ -67,7 +67,8 @@ export class CompatibilityAnalyzer {
 
     const res = await this.groq.complete({
       taskName: 'analyze_job_compatibility',
-      complexity: 'complex',
+      taskType: 'compatibility_classification',
+      complexity: 'standard',
       jsonMode: true,
       temperature: 0.15,
       maxTokens: 1100,

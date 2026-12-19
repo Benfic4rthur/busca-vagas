@@ -84,16 +84,22 @@ describe('Deterministic Filter & Semantic Compatibility Analyzer', () => {
     });
 
     it('scores compatibility 0-100 and records missingInfoNotPenalized cleanly', async () => {
-      const mockFetch: typeof fetch = async (input) => {
+      const mockFetch: typeof fetch = async (input, init) => {
         if (String(input).endsWith('/models')) {
           return new Response(
-            JSON.stringify({ data: [{ id: 'llama-3.3-70b-versatile', active: true }] }),
+            JSON.stringify({
+              data: [
+                { id: 'openai/gpt-oss-20b', owned_by: 'OpenAI', context_window: 131072, active: true },
+                { id: 'openai/gpt-oss-120b', owned_by: 'OpenAI', context_window: 131072, active: true },
+              ],
+            }),
             { status: 200 }
           );
         }
+        const body = JSON.parse(String(init?.body ?? '{}')) as { model?: string };
         return new Response(
           JSON.stringify({
-            model: 'llama-3.3-70b-versatile',
+            model: body.model ?? 'openai/gpt-oss-20b',
             choices: [
               {
                 message: {
@@ -133,7 +139,7 @@ describe('Deterministic Filter & Semantic Compatibility Analyzer', () => {
       expect(analysis.score).toBe(88);
       expect(analysis.missingInfoNotPenalized).toContain('Remuneração não informada');
       expect(analysis.recommendation).toBe('apply');
-      expect(analysis.modelUsed).toBe('llama-3.3-70b-versatile');
+      expect(analysis.modelUsed).toBe('openai/gpt-oss-20b');
     });
   });
 });

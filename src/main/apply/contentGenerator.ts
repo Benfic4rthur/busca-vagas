@@ -40,6 +40,7 @@ export class ApplicationContentGenerator {
     try {
       const res = await this.groq.complete({
         taskName: 'generate_cover_letter',
+        taskType: 'routine',
         complexity: 'standard',
         temperature: 0.35,
         maxTokens: 600,
@@ -192,6 +193,7 @@ export class ApplicationContentGenerator {
     try {
       const res = await this.groq.complete({
         taskName: 'answer_form_question',
+        taskType: 'information_extraction',
         complexity: 'simple',
         jsonMode: true,
         temperature: 0.1,

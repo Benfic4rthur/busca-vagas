@@ -2,16 +2,19 @@ import fs from 'node:fs';
 import { dialog, ipcMain, shell, type BrowserWindow } from 'electron';
 import {
   AddGroqKeySchema,
+  AddGroqKeysBatchSchema,
   ApproveSubmitSchema,
   IdSchema,
   IPC_CHANNELS,
   JobsFilterSchema,
   ResolveInterventionSchema,
+  SaveGroqModelLimitSchema,
   SavePlatformSchema,
   SaveProfileSchema,
   SaveQaSchema,
   SaveSettingsSchema,
   ToggleKeySchema,
+  UpdateGroqKeyMetaSchema,
   UpdateJobStatusSchema,
   ValidateModelsSchema,
   VerifySubmissionSchema,
@@ -115,7 +118,21 @@ export function registerIpcHandlers(deps: {
   ipcMain.handle(IPC_CHANNELS.GROQ_LIST_KEYS, () => groq.listKeys());
   ipcMain.handle(IPC_CHANNELS.GROQ_ADD_KEY, async (_, raw: unknown) => {
     const data = AddGroqKeySchema.parse(raw);
-    return groq.addAndValidateKey(data.label, data.orgGroup, data.apiKey);
+    return groq.addAndValidateKey(data.label, data.orgGroup, data.apiKey, {
+      projectGroup: data.projectGroup,
+      orgSource: data.orgSource,
+      planTier: data.planTier,
+      allowPaidUsage: data.allowPaidUsage,
+    });
+  });
+  ipcMain.handle(IPC_CHANNELS.GROQ_ADD_KEYS_BATCH, async (_, raw: unknown) => {
+    const data = AddGroqKeysBatchSchema.parse(raw);
+    return groq.addKeysBatch(data.items);
+  });
+  ipcMain.handle(IPC_CHANNELS.GROQ_UPDATE_KEY_META, (_, raw: unknown) => {
+    const data = UpdateGroqKeyMetaSchema.parse(raw);
+    const { id, ...patch } = data;
+    return groq.updateKeyMeta(id, patch);
   });
   ipcMain.handle(IPC_CHANNELS.GROQ_VALIDATE_KEY, (_, rawId: unknown) =>
     groq.validateKey(IdSchema.parse(rawId))
@@ -130,13 +147,23 @@ export function registerIpcHandlers(deps: {
     return { ok: true };
   });
   ipcMain.handle(IPC_CHANNELS.GROQ_LIST_MODELS, () => groq.listAvailableModels());
-  ipcMain.handle(IPC_CHANNELS.GROQ_REFRESH_MODELS, () => groq.refreshAllModels());
+  ipcMain.handle(IPC_CHANNELS.GROQ_REFRESH_MODELS, () => groq.refreshAllModels(true));
   ipcMain.handle(IPC_CHANNELS.GROQ_VALIDATE_MODELS, (_, raw: unknown) => {
     const parsed = raw ? ValidateModelsSchema.parse(raw) : {};
     return groq.validateConfiguredModels(parsed.models, parsed.refreshRemote ?? true);
   });
   ipcMain.handle(IPC_CHANNELS.GROQ_GET_QUOTAS, () => groq.listQuotas());
   ipcMain.handle(IPC_CHANNELS.GROQ_GET_USAGE, () => groq.getUsageSummary());
+  ipcMain.handle(IPC_CHANNELS.GROQ_GET_DASHBOARD, () => groq.getQuotaDashboard());
+  ipcMain.handle(IPC_CHANNELS.GROQ_LIST_MODEL_LIMITS, () => groq.listModelLimits());
+  ipcMain.handle(IPC_CHANNELS.GROQ_SAVE_MODEL_LIMIT, (_, raw: unknown) => {
+    const data = SaveGroqModelLimitSchema.parse(raw);
+    return groq.saveModelLimit(data);
+  });
+  ipcMain.handle(IPC_CHANNELS.GROQ_DELETE_MODEL_LIMIT, (_, rawId: unknown) => {
+    groq.deleteModelLimit(IdSchema.parse(rawId));
+    return { ok: true };
+  });
 
   // Jobs
   ipcMain.handle(IPC_CHANNELS.JOBS_LIST, (_, rawFilter: unknown) => {

@@ -26,6 +26,8 @@ export const IPC_CHANNELS = {
   // Groq API Manager
   GROQ_LIST_KEYS: 'groq:list-keys',
   GROQ_ADD_KEY: 'groq:add-key',
+  GROQ_ADD_KEYS_BATCH: 'groq:add-keys-batch',
+  GROQ_UPDATE_KEY_META: 'groq:update-key-meta',
   GROQ_VALIDATE_KEY: 'groq:validate-key',
   GROQ_TOGGLE_KEY: 'groq:toggle-key',
   GROQ_DELETE_KEY: 'groq:delete-key',
@@ -34,6 +36,10 @@ export const IPC_CHANNELS = {
   GROQ_VALIDATE_MODELS: 'groq:validate-models',
   GROQ_GET_QUOTAS: 'groq:get-quotas',
   GROQ_GET_USAGE: 'groq:get-usage',
+  GROQ_GET_DASHBOARD: 'groq:get-dashboard',
+  GROQ_LIST_MODEL_LIMITS: 'groq:list-model-limits',
+  GROQ_SAVE_MODEL_LIMIT: 'groq:save-model-limit',
+  GROQ_DELETE_MODEL_LIMIT: 'groq:delete-model-limit',
   AGENT_RESUME_QUOTA_TASKS: 'agent:resume-quota-tasks',
 
   // Jobs
@@ -66,8 +72,38 @@ export const IPC_CHANNELS = {
 
 export const AddGroqKeySchema = z.object({
   label: z.string().min(1).max(80),
-  orgGroup: z.string().min(1).max(80).default('default'),
+  orgGroup: z.string().max(80).default('default'),
+  projectGroup: z.string().max(80).default('default'),
+  orgSource: z.enum(['auto', 'manual']).optional(),
   apiKey: z.string().min(10).max(300),
+  planTier: z.enum(['free', 'paid']).default('free'),
+  allowPaidUsage: z.boolean().default(false),
+});
+
+export const AddGroqKeysBatchSchema = z.object({
+  items: z.array(AddGroqKeySchema).min(1).max(50),
+});
+
+export const UpdateGroqKeyMetaSchema = z.object({
+  id: z.string().min(1).max(120),
+  label: z.string().min(1).max(80).optional(),
+  orgGroup: z.string().min(1).max(80).optional(),
+  projectGroup: z.string().min(1).max(80).optional(),
+  planTier: z.enum(['free', 'paid']).optional(),
+  allowPaidUsage: z.boolean().optional(),
+});
+
+export const SaveGroqModelLimitSchema = z.object({
+  orgGroup: z.string().max(80).nullable().optional(),
+  projectGroup: z.string().max(80).nullable().optional(),
+  modelId: z.string().min(2).max(120),
+  tpm: z.number().int().min(1).max(10_000_000).nullable(),
+  tpd: z.number().int().min(1).max(1_000_000_000).nullable(),
+  rpm: z.number().int().min(1).max(100_000).nullable(),
+  rpd: z.number().int().min(1).max(10_000_000).nullable(),
+  itpm: z.number().int().min(1).max(10_000_000).nullable().optional(),
+  otpm: z.number().int().min(1).max(10_000_000).nullable().optional(),
+  isPaidModel: z.boolean().optional(),
 });
 
 export const IdSchema = z.string().min(1).max(120);
@@ -251,6 +287,18 @@ export const ValidateModelsSchema = z.object({
   refreshRemote: z.boolean().optional(),
 });
 
+const GroqTaskTypeEnum = z.enum([
+  'routine',
+  'information_extraction',
+  'job_analysis',
+  'compatibility_classification',
+  'resume_processing',
+  'planning',
+  'complex_reasoning',
+  'unknown_form_interpretation',
+  'problem_solving',
+]);
+
 export const SaveSettingsSchema = z.object({
   theme: z.enum(['light', 'dark', 'system']).optional(),
   operationMode: z.enum(['manual', 'assisted', 'autonomous']).optional(),
@@ -266,6 +314,11 @@ export const SaveSettingsSchema = z.object({
   modelSimple: z.string().min(2).max(120).optional(),
   modelStandard: z.string().min(2).max(120).optional(),
   modelComplex: z.string().min(2).max(120).optional(),
-  fallbackModels: z.array(z.string().min(2).max(120)).max(10).optional(),
+  preferredAlternativeModel: z.string().max(120).optional(),
+  fallbackModels: z.array(z.string().min(2).max(120)).max(15).optional(),
+  taskModelOverrides: z.record(GroqTaskTypeEnum, z.string().max(120)).optional(),
+  autoModelSelection: z.boolean().optional(),
+  autoFallbackEnabled: z.boolean().optional(),
   autoResumeAfterQuota: z.boolean().optional(),
+  allowPaidCalls: z.boolean().optional(),
 });

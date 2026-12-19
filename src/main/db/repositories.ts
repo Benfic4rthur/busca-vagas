@@ -8,7 +8,14 @@ import type {
   CompatibilityAnalysis,
   DashboardMetrics,
   GroqApiKeyRecord,
+  GroqMetricSource,
+  GroqModelInfo,
+  GroqModelLimitConfig,
+  GroqOrgSource,
+  GroqPlanTier,
   GroqQuotaState,
+  GroqTaskComplexity,
+  GroqTaskType,
   GroqUsageSummary,
   InterventionReason,
   InterventionRecord,
@@ -42,11 +49,16 @@ export const DEFAULT_SETTINGS: AppSettings = {
   minimizeToTray: true,
   notificationsEnabled: true,
   headlessBrowser: true,
-  modelSimple: 'llama-3.1-8b-instant',
-  modelStandard: 'llama-3.3-70b-versatile',
-  modelComplex: 'llama-3.3-70b-versatile',
-  fallbackModels: ['llama-3.1-8b-instant', 'gemma2-9b-it', 'mixtral-8x7b-32768'],
+  modelSimple: 'openai/gpt-oss-20b',
+  modelStandard: 'openai/gpt-oss-20b',
+  modelComplex: 'openai/gpt-oss-120b',
+  preferredAlternativeModel: 'qwen/qwen3.8-27b',
+  fallbackModels: ['qwen/qwen3.8-27b', 'openai/gpt-oss-20b', 'openai/gpt-oss-120b'],
+  taskModelOverrides: {},
+  autoModelSelection: true,
+  autoFallbackEnabled: true,
   autoResumeAfterQuota: true,
+  allowPaidCalls: false,
 };
 
 export const DEFAULT_PLATFORMS: PlatformConfig[] = [
@@ -390,18 +402,80 @@ export class AppRepositories {
     return this.getPlatform(id)!.config;
   }
 
-  // ---- GROQ KEYS, QUOTAS & USAGE ----
-  addGroqKey(label: string, orgGroup: string, rawApiKey: string): GroqApiKeyRecord {
+  // ---- GROQ KEYS, QUOTAS, LIMITS, CATALOG & USAGE ----
+  addGroqKey(
+    label: string,
+    orgGroup: string,
+    rawApiKey: string,
+    options?: {
+      projectGroup?: string;
+      orgSource?: GroqOrgSource;
+      planTier?: GroqPlanTier;
+      allowPaidUsage?: boolean;
+    }
+  ): GroqApiKeyRecord {
     const id = crypto.randomUUID();
     const encrypted = this.secrets.encrypt(rawApiKey.trim());
     const masked = maskApiKey(rawApiKey);
-    const now = new Date().toISOString();
+    const now = this.nowProvider().toISOString();
+    const projectGroup = options?.projectGroup?.trim() || 'default';
+    const orgSource: GroqOrgSource = options?.orgSource ?? 'manual';
+    const planTier: GroqPlanTier = options?.planTier ?? 'free';
+    const allowPaidUsage = options?.allowPaidUsage ? 1 : 0;
+
     this.db.run(
-      `INSERT INTO groq_keys (id, label, org_group, encrypted_key, masked_key, is_active, is_valid, available_models_json, created_at)
-       VALUES (?, ?, ?, ?, ?, 1, 0, '[]', ?)`,
-      [id, label.trim(), orgGroup.trim() || 'default', encrypted, masked, now]
+      `INSERT INTO groq_keys (
+        id, label, org_group, project_group, org_source, plan_tier, allow_paid_usage,
+        encrypted_key, masked_key, is_active, is_valid, available_models_json, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, '[]', ?)`,
+      [
+        id,
+        label.trim(),
+        orgGroup.trim() || 'default',
+        projectGroup,
+        orgSource,
+        planTier,
+        allowPaidUsage,
+        encrypted,
+        masked,
+        now,
+      ]
     );
     return this.getGroqKeyById(id)!;
+  }
+
+  updateGroqKeyMeta(
+    id: string,
+    patch: {
+      label?: string;
+      orgGroup?: string;
+      projectGroup?: string;
+      orgSource?: GroqOrgSource;
+      planTier?: GroqPlanTier;
+      allowPaidUsage?: boolean;
+    }
+  ): GroqApiKeyRecord | null {
+    const existing = this.getGroqKeyById(id);
+    if (!existing) return null;
+    const nextLabel = patch.label !== undefined ? patch.label.trim() || existing.label : existing.label;
+    const nextOrg =
+      patch.orgGroup !== undefined ? patch.orgGroup.trim() || 'default' : existing.orgGroup;
+    const nextProj =
+      patch.projectGroup !== undefined
+        ? patch.projectGroup.trim() || 'default'
+        : existing.projectGroup;
+    const nextOrgSource = patch.orgSource ?? existing.orgSource;
+    const nextPlanTier = patch.planTier ?? existing.planTier;
+    const nextAllowPaid =
+      patch.allowPaidUsage !== undefined ? patch.allowPaidUsage : existing.allowPaidUsage;
+
+    this.db.run(
+      `UPDATE groq_keys
+       SET label = ?, org_group = ?, project_group = ?, org_source = ?, plan_tier = ?, allow_paid_usage = ?
+       WHERE id = ?`,
+      [nextLabel, nextOrg, nextProj, nextOrgSource, nextPlanTier, nextAllowPaid ? 1 : 0, id]
+    );
+    return this.getGroqKeyById(id);
   }
 
   listGroqKeys(): GroqApiKeyRecord[] {
@@ -409,6 +483,10 @@ export class AppRepositories {
       id: string;
       label: string;
       org_group: string;
+      project_group: string | null;
+      org_source: string | null;
+      plan_tier: string | null;
+      allow_paid_usage: number | null;
       masked_key: string;
       is_active: number;
       is_valid: number;
@@ -416,12 +494,20 @@ export class AppRepositories {
       last_error: string | null;
       available_models_json: string;
       created_at: string;
-    }>('SELECT id, label, org_group, masked_key, is_active, is_valid, last_validated_at, last_error, available_models_json, created_at FROM groq_keys ORDER BY created_at ASC');
+    }>(
+      `SELECT id, label, org_group, project_group, org_source, plan_tier, allow_paid_usage,
+              masked_key, is_active, is_valid, last_validated_at, last_error, available_models_json, created_at
+       FROM groq_keys ORDER BY created_at ASC`
+    );
 
     return rows.map((r) => ({
       id: r.id,
       label: r.label,
       orgGroup: r.org_group,
+      projectGroup: r.project_group || 'default',
+      orgSource: (r.org_source === 'auto' ? 'auto' : 'manual') as GroqOrgSource,
+      planTier: (r.plan_tier === 'paid' ? 'paid' : 'free') as GroqPlanTier,
+      allowPaidUsage: Number(r.allow_paid_usage ?? 0) === 1,
       maskedKey: r.masked_key,
       isActive: r.is_active === 1,
       isValid: r.is_valid === 1,
@@ -456,7 +542,7 @@ export class AppRepositories {
       [
         isValid ? 1 : 0,
         JSON.stringify(availableModels),
-        new Date().toISOString(),
+        this.nowProvider().toISOString(),
         lastError ? redactSecrets(lastError) : null,
         id,
       ]
@@ -471,20 +557,85 @@ export class AppRepositories {
     this.db.run('DELETE FROM groq_keys WHERE id = ?', [id]);
   }
 
-  upsertGroqQuota(state: GroqQuotaState): void {
+  upsertGroqQuota(state: {
+    orgGroup: string;
+    modelId: string;
+    limitRequests: number | null;
+    remainingRequests: number | null;
+    resetRequestsAt: string | null;
+    rpdSource?: GroqMetricSource;
+    rpdUnreconciledRequests?: number;
+    limitTokens: number | null;
+    remainingTokens: number | null;
+    resetTokensAt: string | null;
+    tpmSource?: GroqMetricSource;
+    tpmUnreconciledTokens?: number;
+    cooldownUntil: string | null;
+    lastRateLimitDimension?: string | null;
+    updatedAt: string;
+    replaceExact?: boolean;
+  }): void {
+    if (state.replaceExact) {
+      this.db.run(
+        `INSERT INTO groq_quotas (
+          org_group, model_id, limit_requests, remaining_requests, reset_requests_at, rpd_source,
+          rpd_unreconciled_requests, limit_tokens, remaining_tokens, reset_tokens_at, tpm_source,
+          tpm_unreconciled_tokens, cooldown_until, last_rate_limit_dimension, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(org_group, model_id) DO UPDATE SET
+          limit_requests = excluded.limit_requests,
+          remaining_requests = excluded.remaining_requests,
+          reset_requests_at = excluded.reset_requests_at,
+          rpd_source = excluded.rpd_source,
+          rpd_unreconciled_requests = excluded.rpd_unreconciled_requests,
+          limit_tokens = excluded.limit_tokens,
+          remaining_tokens = excluded.remaining_tokens,
+          reset_tokens_at = excluded.reset_tokens_at,
+          tpm_source = excluded.tpm_source,
+          tpm_unreconciled_tokens = excluded.tpm_unreconciled_tokens,
+          cooldown_until = excluded.cooldown_until,
+          last_rate_limit_dimension = excluded.last_rate_limit_dimension,
+          updated_at = excluded.updated_at`,
+        [
+          state.orgGroup,
+          state.modelId,
+          state.limitRequests,
+          state.remainingRequests,
+          state.resetRequestsAt,
+          state.rpdSource ?? 'estimated',
+          state.rpdUnreconciledRequests ?? 0,
+          state.limitTokens,
+          state.remainingTokens,
+          state.resetTokensAt,
+          state.tpmSource ?? 'estimated',
+          state.tpmUnreconciledTokens ?? 0,
+          state.cooldownUntil,
+          state.lastRateLimitDimension ?? null,
+          state.updatedAt,
+        ]
+      );
+      return;
+    }
+
     this.db.run(
       `INSERT INTO groq_quotas (
-        org_group, model_id, limit_requests, remaining_requests, reset_requests_at,
-        limit_tokens, remaining_tokens, reset_tokens_at, cooldown_until, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        org_group, model_id, limit_requests, remaining_requests, reset_requests_at, rpd_source,
+        rpd_unreconciled_requests, limit_tokens, remaining_tokens, reset_tokens_at, tpm_source,
+        tpm_unreconciled_tokens, cooldown_until, last_rate_limit_dimension, updated_at
+      ) VALUES (?, ?, ?, ?, ?, COALESCE(?, 'estimated'), ?, ?, ?, ?, COALESCE(?, 'estimated'), ?, ?, ?, ?)
       ON CONFLICT(org_group, model_id) DO UPDATE SET
         limit_requests = COALESCE(excluded.limit_requests, groq_quotas.limit_requests),
         remaining_requests = COALESCE(excluded.remaining_requests, groq_quotas.remaining_requests),
         reset_requests_at = COALESCE(excluded.reset_requests_at, groq_quotas.reset_requests_at),
+        rpd_source = COALESCE(?, groq_quotas.rpd_source),
+        rpd_unreconciled_requests = COALESCE(?, groq_quotas.rpd_unreconciled_requests),
         limit_tokens = COALESCE(excluded.limit_tokens, groq_quotas.limit_tokens),
         remaining_tokens = COALESCE(excluded.remaining_tokens, groq_quotas.remaining_tokens),
         reset_tokens_at = COALESCE(excluded.reset_tokens_at, groq_quotas.reset_tokens_at),
+        tpm_source = COALESCE(?, groq_quotas.tpm_source),
+        tpm_unreconciled_tokens = COALESCE(?, groq_quotas.tpm_unreconciled_tokens),
         cooldown_until = excluded.cooldown_until,
+        last_rate_limit_dimension = COALESCE(excluded.last_rate_limit_dimension, groq_quotas.last_rate_limit_dimension),
         updated_at = excluded.updated_at`,
       [
         state.orgGroup,
@@ -492,26 +643,110 @@ export class AppRepositories {
         state.limitRequests,
         state.remainingRequests,
         state.resetRequestsAt,
+        state.rpdSource ?? null,
+        state.rpdUnreconciledRequests ?? 0,
         state.limitTokens,
         state.remainingTokens,
         state.resetTokensAt,
+        state.tpmSource ?? null,
+        state.tpmUnreconciledTokens ?? 0,
         state.cooldownUntil,
+        state.lastRateLimitDimension ?? null,
         state.updatedAt,
+        state.rpdSource ?? null,
+        state.rpdUnreconciledRequests ?? null,
+        state.tpmSource ?? null,
+        state.tpmUnreconciledTokens ?? null,
       ]
     );
   }
 
-  listGroqQuotas(): GroqQuotaState[] {
+  getRawGroqQuota(orgGroup: string, modelId: string): {
+    orgGroup: string;
+    modelId: string;
+    limitRequests: number | null;
+    remainingRequests: number | null;
+    resetRequestsAt: string | null;
+    rpdSource: GroqMetricSource;
+    rpdUnreconciledRequests: number;
+    limitTokens: number | null;
+    remainingTokens: number | null;
+    resetTokensAt: string | null;
+    tpmSource: GroqMetricSource;
+    tpmUnreconciledTokens: number;
+    cooldownUntil: string | null;
+    lastRateLimitDimension: string | null;
+    updatedAt: string;
+  } | null {
+    const r = this.db.get<{
+      org_group: string;
+      model_id: string;
+      limit_requests: number | null;
+      remaining_requests: number | null;
+      reset_requests_at: string | null;
+      rpd_source: string | null;
+      rpd_unreconciled_requests: number | null;
+      limit_tokens: number | null;
+      remaining_tokens: number | null;
+      reset_tokens_at: string | null;
+      tpm_source: string | null;
+      tpm_unreconciled_tokens: number | null;
+      cooldown_until: string | null;
+      last_rate_limit_dimension: string | null;
+      updated_at: string;
+    }>('SELECT * FROM groq_quotas WHERE org_group = ? AND model_id = ?', [orgGroup, modelId]);
+    if (!r) return null;
+    return {
+      orgGroup: r.org_group,
+      modelId: r.model_id,
+      limitRequests: r.limit_requests,
+      remainingRequests: r.remaining_requests,
+      resetRequestsAt: r.reset_requests_at,
+      rpdSource: (r.rpd_source === 'confirmed' ? 'confirmed' : 'estimated') as GroqMetricSource,
+      rpdUnreconciledRequests: Number(r.rpd_unreconciled_requests ?? 0),
+      limitTokens: r.limit_tokens,
+      remainingTokens: r.remaining_tokens,
+      resetTokensAt: r.reset_tokens_at,
+      tpmSource: (r.tpm_source === 'confirmed' ? 'confirmed' : 'estimated') as GroqMetricSource,
+      tpmUnreconciledTokens: Number(r.tpm_unreconciled_tokens ?? 0),
+      cooldownUntil: r.cooldown_until,
+      lastRateLimitDimension: r.last_rate_limit_dimension ?? null,
+      updatedAt: r.updated_at,
+    };
+  }
+
+  listRawGroqQuotas(): Array<{
+    orgGroup: string;
+    modelId: string;
+    limitRequests: number | null;
+    remainingRequests: number | null;
+    resetRequestsAt: string | null;
+    rpdSource: GroqMetricSource;
+    rpdUnreconciledRequests: number;
+    limitTokens: number | null;
+    remainingTokens: number | null;
+    resetTokensAt: string | null;
+    tpmSource: GroqMetricSource;
+    tpmUnreconciledTokens: number;
+    cooldownUntil: string | null;
+    lastRateLimitDimension: string | null;
+    updatedAt: string;
+  }> {
     const rows = this.db.all<{
       org_group: string;
       model_id: string;
       limit_requests: number | null;
       remaining_requests: number | null;
       reset_requests_at: string | null;
+      rpd_source: string | null;
+      rpd_unreconciled_requests: number | null;
       limit_tokens: number | null;
       remaining_tokens: number | null;
       reset_tokens_at: string | null;
+      tpm_source: string | null;
+      tpm_unreconciled_tokens: number | null;
       cooldown_until: string | null;
+      last_rate_limit_dimension: string | null;
       updated_at: string;
     }>('SELECT * FROM groq_quotas ORDER BY updated_at DESC');
 
@@ -521,77 +756,430 @@ export class AppRepositories {
       limitRequests: r.limit_requests,
       remainingRequests: r.remaining_requests,
       resetRequestsAt: r.reset_requests_at,
+      rpdSource: (r.rpd_source === 'confirmed' ? 'confirmed' : 'estimated') as GroqMetricSource,
+      rpdUnreconciledRequests: Number(r.rpd_unreconciled_requests ?? 0),
       limitTokens: r.limit_tokens,
       remainingTokens: r.remaining_tokens,
       resetTokensAt: r.reset_tokens_at,
+      tpmSource: (r.tpm_source === 'confirmed' ? 'confirmed' : 'estimated') as GroqMetricSource,
+      tpmUnreconciledTokens: Number(r.tpm_unreconciled_tokens ?? 0),
       cooldownUntil: r.cooldown_until,
+      lastRateLimitDimension: r.last_rate_limit_dimension ?? null,
       updatedAt: r.updated_at,
+    }));
+  }
+
+  listGroqQuotas(): GroqQuotaState[] {
+    return this.listRawGroqQuotas().map((r) => ({
+      ...r,
+      limitTpd: null,
+      usedTpd: 0,
+      remainingTpd: null,
+      resetTpdAt: null,
+      tpdSource: 'estimated',
+      limitRpm: null,
+      usedRpm: 0,
+      remainingRpm: null,
+      resetRpmAt: null,
+      rpmSource: 'estimated',
+      limitItpm: null,
+      usedItpm: 0,
+      remainingItpm: null,
+      itpmSource: 'estimated',
+      limitOtpm: null,
+      usedOtpm: 0,
+      remainingOtpm: null,
+      otpmSource: 'estimated',
+      reservedRequests: 0,
+      reservedTokens: 0,
+      reservedInputTokens: 0,
+      reservedOutputTokens: 0,
+      blockedDimensions: [],
+      recoveryAt: null,
+    }));
+  }
+
+  // ---- GROQ MODEL LIMITS ----
+  listGroqModelLimits(): GroqModelLimitConfig[] {
+    const rows = this.db.all<{
+      id: string;
+      scope_key: string;
+      org_group: string | null;
+      project_group: string | null;
+      model_id: string;
+      tpm: number | null;
+      tpd: number | null;
+      rpm: number | null;
+      rpd: number | null;
+      itpm: number | null;
+      otpm: number | null;
+      is_paid_model: number;
+      updated_at: string;
+    }>('SELECT * FROM groq_model_limits ORDER BY scope_key ASC, model_id ASC');
+
+    return rows.map((r) => ({
+      id: r.id,
+      scopeKey: r.scope_key,
+      orgGroup: r.org_group,
+      projectGroup: r.project_group,
+      modelId: r.model_id,
+      tpm: r.tpm,
+      tpd: r.tpd,
+      rpm: r.rpm,
+      rpd: r.rpd,
+      itpm: r.itpm,
+      otpm: r.otpm,
+      isPaidModel: Number(r.is_paid_model) === 1,
+      updatedAt: r.updated_at,
+    }));
+  }
+
+  upsertGroqModelLimit(input: {
+    orgGroup?: string | null;
+    projectGroup?: string | null;
+    modelId: string;
+    tpm: number | null;
+    tpd: number | null;
+    rpm: number | null;
+    rpd: number | null;
+    itpm?: number | null;
+    otpm?: number | null;
+    isPaidModel?: boolean;
+  }): GroqModelLimitConfig {
+    const org = input.orgGroup?.trim() || null;
+    const proj = org && input.projectGroup?.trim() ? input.projectGroup.trim() : null;
+    const scopeKey = org ? (proj ? `org:${org}:proj:${proj}` : `org:${org}`) : 'global';
+    const modelId = input.modelId.trim();
+    const now = this.nowProvider().toISOString();
+    const id = crypto.randomUUID();
+
+    this.db.run(
+      `INSERT INTO groq_model_limits (
+        id, scope_key, org_group, project_group, model_id,
+        tpm, tpd, rpm, rpd, itpm, otpm, is_paid_model, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(scope_key, model_id) DO UPDATE SET
+        org_group = excluded.org_group,
+        project_group = excluded.project_group,
+        tpm = excluded.tpm,
+        tpd = excluded.tpd,
+        rpm = excluded.rpm,
+        rpd = excluded.rpd,
+        itpm = excluded.itpm,
+        otpm = excluded.otpm,
+        is_paid_model = excluded.is_paid_model,
+        updated_at = excluded.updated_at`,
+      [
+        id,
+        scopeKey,
+        org,
+        proj,
+        modelId,
+        input.tpm,
+        input.tpd,
+        input.rpm,
+        input.rpd,
+        input.itpm ?? null,
+        input.otpm ?? null,
+        input.isPaidModel ? 1 : 0,
+        now,
+      ]
+    );
+
+    return this.listGroqModelLimits().find((l) => l.scopeKey === scopeKey && l.modelId === modelId)!;
+  }
+
+  deleteGroqModelLimit(id: string): void {
+    this.db.run('DELETE FROM groq_model_limits WHERE id = ?', [id]);
+  }
+
+  // ---- GROQ MODEL CATALOG CACHE ----
+  upsertGroqModelCatalog(models: GroqModelInfo[]): void {
+    const now = this.nowProvider().toISOString();
+    this.db.transaction(() => {
+      for (const m of models) {
+        this.db.run(
+          `INSERT INTO groq_model_catalog (
+            model_id, owned_by, context_window, tier, active, is_paid, unavailable_reason, last_checked_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(model_id) DO UPDATE SET
+            owned_by = excluded.owned_by,
+            context_window = excluded.context_window,
+            tier = excluded.tier,
+            active = excluded.active,
+            is_paid = excluded.is_paid,
+            unavailable_reason = excluded.unavailable_reason,
+            last_checked_at = excluded.last_checked_at`,
+          [
+            m.id,
+            m.ownedBy,
+            m.contextWindow,
+            m.tier,
+            m.active ? 1 : 0,
+            m.isPaid ? 1 : 0,
+            m.unavailableReason ?? null,
+            m.lastCheckedAt ?? now,
+          ]
+        );
+      }
+    });
+  }
+
+  listGroqModelCatalog(): GroqModelInfo[] {
+    const rows = this.db.all<{
+      model_id: string;
+      owned_by: string;
+      context_window: number;
+      tier: string;
+      active: number;
+      is_paid: number;
+      unavailable_reason: string | null;
+      last_checked_at: string;
+    }>('SELECT * FROM groq_model_catalog ORDER BY model_id ASC');
+
+    return rows.map((r) => ({
+      id: r.model_id,
+      ownedBy: r.owned_by,
+      contextWindow: Number(r.context_window),
+      tier: (r.tier === 'simple' || r.tier === 'complex' ? r.tier : 'standard') as GroqTaskComplexity,
+      active: Number(r.active) === 1,
+      isPaid: Number(r.is_paid) === 1,
+      unavailableReason: r.unavailable_reason,
+      lastCheckedAt: r.last_checked_at,
     }));
   }
 
   recordGroqUsage(entry: {
     keyId: string;
     orgGroup: string;
+    projectGroup?: string;
     modelId: string;
     taskName: string;
+    taskType?: GroqTaskType;
     promptTokens: number;
     completionTokens: number;
     totalTokens: number;
     statusCode: number;
   }): void {
     this.db.run(
-      `INSERT INTO groq_usage (id, key_id, org_group, model_id, task_name, prompt_tokens, completion_tokens, total_tokens, status_code, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO groq_usage (
+        id, key_id, org_group, project_group, model_id, task_name, task_type,
+        prompt_tokens, completion_tokens, total_tokens, status_code, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         crypto.randomUUID(),
         entry.keyId,
         entry.orgGroup,
+        entry.projectGroup?.trim() || 'default',
         entry.modelId,
         entry.taskName,
+        entry.taskType ?? 'routine',
         entry.promptTokens,
         entry.completionTokens,
         entry.totalTokens,
         entry.statusCode,
-        new Date().toISOString(),
+        this.nowProvider().toISOString(),
       ]
     );
+  }
+
+  /**
+   * Returns persisted usage aggregates within a sliding window [sinceIso, now] for an org + model
+   * (or optionally narrowed to a single projectGroup within that org).
+   * Counts successful calls (2xx) for token/request budgets; also exposes oldest event timestamp
+   * so exact rolling window recovery times can be computed.
+   */
+  getGroqWindowUsage(
+    orgGroup: string,
+    modelId: string,
+    sinceIso: string,
+    projectGroup?: string | null
+  ): {
+    requests: number;
+    promptTokens: number;
+    completionTokens: number;
+    totalTokens: number;
+    oldestCreatedAt: string | null;
+  } {
+    const row = projectGroup
+      ? this.db.get<{
+          reqs: number;
+          prompt: number;
+          completion: number;
+          tokens: number;
+          oldest: string | null;
+        }>(
+          `SELECT COUNT(*) as reqs,
+                  COALESCE(SUM(prompt_tokens), 0) as prompt,
+                  COALESCE(SUM(completion_tokens), 0) as completion,
+                  COALESCE(SUM(total_tokens), 0) as tokens,
+                  MIN(created_at) as oldest
+           FROM groq_usage
+           WHERE org_group = ? AND project_group = ? AND model_id = ? AND status_code >= 200 AND status_code < 300 AND created_at >= ?`,
+          [orgGroup, projectGroup, modelId, sinceIso]
+        )
+      : this.db.get<{
+          reqs: number;
+          prompt: number;
+          completion: number;
+          tokens: number;
+          oldest: string | null;
+        }>(
+          `SELECT COUNT(*) as reqs,
+                  COALESCE(SUM(prompt_tokens), 0) as prompt,
+                  COALESCE(SUM(completion_tokens), 0) as completion,
+                  COALESCE(SUM(total_tokens), 0) as tokens,
+                  MIN(created_at) as oldest
+           FROM groq_usage
+           WHERE org_group = ? AND model_id = ? AND status_code >= 200 AND status_code < 300 AND created_at >= ?`,
+          [orgGroup, modelId, sinceIso]
+        );
+
+    return {
+      requests: Number(row?.reqs ?? 0),
+      promptTokens: Number(row?.prompt ?? 0),
+      completionTokens: Number(row?.completion ?? 0),
+      totalTokens: Number(row?.tokens ?? 0),
+      oldestCreatedAt: row?.oldest ?? null,
+    };
   }
 
   getGroqUsageSummary(): GroqUsageSummary {
     const total = this.db.get<{
       reqs: number;
+      ok_reqs: number;
+      fail_reqs: number;
       prompt: number;
       completion: number;
       tokens: number;
     }>(
-      `SELECT COUNT(*) as reqs, COALESCE(SUM(prompt_tokens), 0) as prompt,
-              COALESCE(SUM(completion_tokens), 0) as completion, COALESCE(SUM(total_tokens), 0) as tokens
+      `SELECT COUNT(*) as reqs,
+              SUM(CASE WHEN status_code >= 200 AND status_code < 300 THEN 1 ELSE 0 END) as ok_reqs,
+              SUM(CASE WHEN status_code < 200 OR status_code >= 300 THEN 1 ELSE 0 END) as fail_reqs,
+              COALESCE(SUM(prompt_tokens), 0) as prompt,
+              COALESCE(SUM(completion_tokens), 0) as completion,
+              COALESCE(SUM(total_tokens), 0) as tokens
        FROM groq_usage`
     );
 
-    const todayPrefix = new Date().toISOString().slice(0, 10);
-    const today = this.db.get<{ reqs: number; tokens: number }>(
-      `SELECT COUNT(*) as reqs, COALESCE(SUM(total_tokens), 0) as tokens
+    const todayPrefix = this.nowProvider().toISOString().slice(0, 10);
+    const today = this.db.get<{
+      reqs: number;
+      ok_reqs: number;
+      fail_reqs: number;
+      tokens: number;
+    }>(
+      `SELECT COUNT(*) as reqs,
+              SUM(CASE WHEN status_code >= 200 AND status_code < 300 THEN 1 ELSE 0 END) as ok_reqs,
+              SUM(CASE WHEN status_code < 200 OR status_code >= 300 THEN 1 ELSE 0 END) as fail_reqs,
+              COALESCE(SUM(total_tokens), 0) as tokens
        FROM groq_usage WHERE created_at LIKE ?`,
       [`${todayPrefix}%`]
     );
 
-    const byModel = this.db.all<{ model_id: string; reqs: number; tokens: number }>(
-      `SELECT model_id, COUNT(*) as reqs, COALESCE(SUM(total_tokens), 0) as tokens
+    const byModel = this.db.all<{
+      model_id: string;
+      reqs: number;
+      ok_reqs: number;
+      fail_reqs: number;
+      tokens: number;
+    }>(
+      `SELECT model_id,
+              COUNT(*) as reqs,
+              SUM(CASE WHEN status_code >= 200 AND status_code < 300 THEN 1 ELSE 0 END) as ok_reqs,
+              SUM(CASE WHEN status_code < 200 OR status_code >= 300 THEN 1 ELSE 0 END) as fail_reqs,
+              COALESCE(SUM(total_tokens), 0) as tokens
        FROM groq_usage GROUP BY model_id ORDER BY tokens DESC`
+    );
+
+    const byOrg = this.db.all<{
+      org_group: string;
+      reqs: number;
+      ok_reqs: number;
+      fail_reqs: number;
+      tokens: number;
+      today_reqs: number;
+      today_ok_reqs: number;
+      today_fail_reqs: number;
+      today_tokens: number;
+    }>(
+      `SELECT org_group,
+              COUNT(*) as reqs,
+              SUM(CASE WHEN status_code >= 200 AND status_code < 300 THEN 1 ELSE 0 END) as ok_reqs,
+              SUM(CASE WHEN status_code < 200 OR status_code >= 300 THEN 1 ELSE 0 END) as fail_reqs,
+              COALESCE(SUM(total_tokens), 0) as tokens,
+              SUM(CASE WHEN created_at LIKE ? THEN 1 ELSE 0 END) as today_reqs,
+              SUM(CASE WHEN created_at LIKE ? AND status_code >= 200 AND status_code < 300 THEN 1 ELSE 0 END) as today_ok_reqs,
+              SUM(CASE WHEN created_at LIKE ? AND (status_code < 200 OR status_code >= 300) THEN 1 ELSE 0 END) as today_fail_reqs,
+              COALESCE(SUM(CASE WHEN created_at LIKE ? THEN total_tokens ELSE 0 END), 0) as today_tokens
+       FROM groq_usage
+       GROUP BY org_group
+       ORDER BY tokens DESC`,
+      [`${todayPrefix}%`, `${todayPrefix}%`, `${todayPrefix}%`, `${todayPrefix}%`]
+    );
+
+    const byProject = this.db.all<{
+      org_group: string;
+      project_group: string | null;
+      model_id: string;
+      reqs: number;
+      ok_reqs: number;
+      fail_reqs: number;
+      prompt: number;
+      completion: number;
+      tokens: number;
+    }>(
+      `SELECT org_group, project_group, model_id,
+              COUNT(*) as reqs,
+              SUM(CASE WHEN status_code >= 200 AND status_code < 300 THEN 1 ELSE 0 END) as ok_reqs,
+              SUM(CASE WHEN status_code < 200 OR status_code >= 300 THEN 1 ELSE 0 END) as fail_reqs,
+              COALESCE(SUM(prompt_tokens), 0) as prompt,
+              COALESCE(SUM(completion_tokens), 0) as completion,
+              COALESCE(SUM(total_tokens), 0) as tokens
+       FROM groq_usage
+       GROUP BY org_group, project_group, model_id
+       ORDER BY tokens DESC`
     );
 
     return {
       totalRequests: Number(total?.reqs ?? 0),
+      successfulRequests: Number(total?.ok_reqs ?? 0),
+      failedRequests: Number(total?.fail_reqs ?? 0),
       totalPromptTokens: Number(total?.prompt ?? 0),
       totalCompletionTokens: Number(total?.completion ?? 0),
       totalTokens: Number(total?.tokens ?? 0),
       todayRequests: Number(today?.reqs ?? 0),
+      todaySuccessfulRequests: Number(today?.ok_reqs ?? 0),
+      todayFailedRequests: Number(today?.fail_reqs ?? 0),
       todayTokens: Number(today?.tokens ?? 0),
       byModel: byModel.map((m) => ({
         modelId: m.model_id,
         requests: Number(m.reqs),
+        successfulRequests: Number(m.ok_reqs ?? 0),
+        failedRequests: Number(m.fail_reqs ?? 0),
         tokens: Number(m.tokens),
+      })),
+      byOrganization: byOrg.map((o) => ({
+        orgGroup: o.org_group,
+        requests: Number(o.reqs),
+        successfulRequests: Number(o.ok_reqs ?? 0),
+        failedRequests: Number(o.fail_reqs ?? 0),
+        tokens: Number(o.tokens),
+        todayRequests: Number(o.today_reqs ?? 0),
+        todaySuccessfulRequests: Number(o.today_ok_reqs ?? 0),
+        todayFailedRequests: Number(o.today_fail_reqs ?? 0),
+        todayTokens: Number(o.today_tokens ?? 0),
+      })),
+      byProject: byProject.map((p) => ({
+        orgGroup: p.org_group,
+        projectGroup: p.project_group || 'default',
+        modelId: p.model_id,
+        requests: Number(p.reqs),
+        successfulRequests: Number(p.ok_reqs ?? 0),
+        failedRequests: Number(p.fail_reqs ?? 0),
+        promptTokens: Number(p.prompt),
+        completionTokens: Number(p.completion),
+        totalTokens: Number(p.tokens),
       })),
     };
   }
@@ -1845,6 +2433,7 @@ export class AppRepositories {
       interventions: this.listInterventions(),
       groqKeysMetadata: this.listGroqKeys(),
       groqQuotas: this.listGroqQuotas(),
+      groqModelLimits: this.listGroqModelLimits(),
       groqUsage: this.getGroqUsageSummary(),
       activityLogs: this.listLogs(1000),
     };
@@ -1856,6 +2445,8 @@ export class AppRepositories {
         'profile',
         'groq_keys',
         'groq_quotas',
+        'groq_model_limits',
+        'groq_model_catalog',
         'groq_usage',
         'daily_apply_reservations',
         'applications',

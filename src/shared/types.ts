@@ -89,10 +89,29 @@ export interface QaMemoryItem {
 
 export type GroqTaskComplexity = 'simple' | 'standard' | 'complex';
 
+export type GroqTaskType =
+  | 'routine'
+  | 'information_extraction'
+  | 'job_analysis'
+  | 'compatibility_classification'
+  | 'resume_processing'
+  | 'planning'
+  | 'complex_reasoning'
+  | 'unknown_form_interpretation'
+  | 'problem_solving';
+
+export type GroqPlanTier = 'free' | 'paid';
+export type GroqOrgSource = 'auto' | 'manual';
+export type GroqMetricSource = 'confirmed' | 'estimated';
+
 export interface GroqApiKeyRecord {
   id: string;
   label: string;
   orgGroup: string;
+  projectGroup: string;
+  orgSource: GroqOrgSource;
+  planTier: GroqPlanTier;
+  allowPaidUsage: boolean;
   maskedKey: string;
   isActive: boolean;
   isValid: boolean;
@@ -102,19 +121,78 @@ export interface GroqApiKeyRecord {
   createdAt: string;
 }
 
+export interface GroqModelDefaultLimits {
+  tpm: number | null;
+  tpd: number | null;
+  rpm: number | null;
+  rpd: number | null;
+  itpm: number | null;
+  otpm: number | null;
+}
+
+export interface GroqModelLimitConfig {
+  id: string;
+  scopeKey: string;
+  orgGroup: string | null;
+  projectGroup: string | null;
+  modelId: string;
+  tpm: number | null;
+  tpd: number | null;
+  rpm: number | null;
+  rpd: number | null;
+  itpm: number | null;
+  otpm: number | null;
+  isPaidModel: boolean;
+  updatedAt: string;
+}
+
 export interface GroqModelInfo {
   id: string;
   ownedBy: string;
   contextWindow: number;
   tier: GroqTaskComplexity;
   active: boolean;
+  isPaid?: boolean;
+  defaultLimits?: GroqModelDefaultLimits;
+  lastCheckedAt?: string | null;
+  unavailableReason?: string | null;
 }
 
 export interface GroqModelValidationItem {
   modelId: string;
   available: boolean;
+  active: boolean;
+  contextWindow: number | null;
+  tier: GroqTaskComplexity | null;
+  isPaid: boolean;
   supportedKeyLabels: string[];
+  supportedOrgGroups: string[];
   reason: string | null;
+}
+
+export interface BatchGroqKeyItemInput {
+  label: string;
+  orgGroup: string;
+  projectGroup?: string;
+  orgSource?: GroqOrgSource;
+  apiKey: string;
+  planTier?: GroqPlanTier;
+  allowPaidUsage?: boolean;
+}
+
+export interface BatchGroqKeyResult {
+  addedCount: number;
+  validCount: number;
+  failedCount: number;
+  results: Array<{
+    label: string;
+    orgGroup: string;
+    projectGroup: string;
+    key: GroqApiKeyRecord | null;
+    valid: boolean;
+    modelsCount: number;
+    error: string | null;
+  }>;
 }
 
 export interface PurgeResult {
@@ -131,25 +209,147 @@ export interface GroqQuotaState {
   limitRequests: number | null;
   remainingRequests: number | null;
   resetRequestsAt: string | null;
+  rpdSource: GroqMetricSource;
   limitTokens: number | null;
   remainingTokens: number | null;
   resetTokensAt: string | null;
+  tpmSource: GroqMetricSource;
+  limitTpd: number | null;
+  usedTpd: number;
+  remainingTpd: number | null;
+  resetTpdAt: string | null;
+  tpdSource: GroqMetricSource;
+  limitRpm: number | null;
+  usedRpm: number;
+  remainingRpm: number | null;
+  resetRpmAt: string | null;
+  rpmSource: GroqMetricSource;
+  limitItpm: number | null;
+  usedItpm: number;
+  remainingItpm: number | null;
+  itpmSource: GroqMetricSource;
+  limitOtpm: number | null;
+  usedOtpm: number;
+  remainingOtpm: number | null;
+  otpmSource: GroqMetricSource;
+  reservedRequests: number;
+  reservedTokens: number;
+  reservedInputTokens: number;
+  reservedOutputTokens: number;
   cooldownUntil: string | null;
+  lastRateLimitDimension: string | null;
+  blockedDimensions: string[];
+  recoveryAt: string | null;
   updatedAt: string;
+}
+
+export interface GroqProjectQuotaState {
+  orgGroup: string;
+  projectGroup: string;
+  modelId: string;
+  hasProjectLimits: boolean;
+  // Project-only usage & limits
+  limitTpm: number | null;
+  usedTpm: number;
+  remainingTpm: number | null;
+  resetTpmAt: string | null;
+  limitTpd: number | null;
+  usedTpd: number;
+  remainingTpd: number | null;
+  resetTpdAt: string | null;
+  limitRpm: number | null;
+  usedRpm: number;
+  remainingRpm: number | null;
+  resetRpmAt: string | null;
+  limitRpd: number | null;
+  usedRpd: number;
+  remainingRpd: number | null;
+  resetRpdAt: string | null;
+  limitItpm: number | null;
+  usedItpm: number;
+  remainingItpm: number | null;
+  limitOtpm: number | null;
+  usedOtpm: number;
+  remainingOtpm: number | null;
+  // Effective remaining (simultaneously bounded by project cap & org shared ceiling)
+  effectiveRemainingTpm: number | null;
+  effectiveRemainingTpd: number | null;
+  effectiveRemainingRpm: number | null;
+  effectiveRemainingRpd: number | null;
+  effectiveRemainingItpm: number | null;
+  effectiveRemainingOtpm: number | null;
+  reservedRequests: number;
+  reservedTokens: number;
+  reservedInputTokens: number;
+  reservedOutputTokens: number;
+  blockedDimensions: string[];
+  recoveryAt: string | null;
+}
+
+export interface GroqUsageByScope {
+  orgGroup: string;
+  projectGroup: string;
+  modelId: string;
+  requests: number;
+  successfulRequests: number;
+  failedRequests: number;
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
 }
 
 export interface GroqUsageSummary {
   totalRequests: number;
+  successfulRequests: number;
+  failedRequests: number;
   totalPromptTokens: number;
   totalCompletionTokens: number;
   totalTokens: number;
   todayRequests: number;
+  todaySuccessfulRequests: number;
+  todayFailedRequests: number;
   todayTokens: number;
   byModel: Array<{
     modelId: string;
     requests: number;
+    successfulRequests: number;
+    failedRequests: number;
     tokens: number;
   }>;
+  byOrganization: Array<{
+    orgGroup: string;
+    requests: number;
+    successfulRequests: number;
+    failedRequests: number;
+    tokens: number;
+    todayRequests: number;
+    todaySuccessfulRequests: number;
+    todayFailedRequests: number;
+    todayTokens: number;
+  }>;
+  byProject: GroqUsageByScope[];
+}
+
+export interface GroqOrgCapacitySummary {
+  orgGroup: string;
+  keyCount: number;
+  activeValidKeyCount: number;
+  projects: string[];
+  planTier: GroqPlanTier;
+  orgSource: GroqOrgSource;
+  quotas: GroqQuotaState[];
+  projectQuotas: GroqProjectQuotaState[];
+}
+
+export interface GroqQuotaDashboard {
+  totalKeys: number;
+  activeValidKeys: number;
+  distinctOrganizations: number;
+  activeDistinctOrganizations: number;
+  paidCallsAllowed: boolean;
+  nextRecoveryAt: string | null;
+  organizations: GroqOrgCapacitySummary[];
+  usage: GroqUsageSummary;
 }
 
 export type PlatformId =
@@ -355,8 +555,13 @@ export interface AppSettings {
   modelSimple: string;
   modelStandard: string;
   modelComplex: string;
+  preferredAlternativeModel: string;
   fallbackModels: string[];
+  taskModelOverrides: Partial<Record<GroqTaskType, string>>;
+  autoModelSelection: boolean;
+  autoFallbackEnabled: boolean;
   autoResumeAfterQuota: boolean;
+  allowPaidCalls: boolean;
 }
 
 export type AgentRunState = 'idle' | 'running' | 'paused' | 'waiting_quota' | 'stopping';

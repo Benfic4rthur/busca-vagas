@@ -216,4 +216,62 @@ export const MIGRATIONS: Migration[] = [
         ON daily_apply_reservations(job_id, status);
     `,
   },
+  {
+    version: 3,
+    name: 'groq_quota_projects_limits_and_catalog_cache',
+    sql: `
+      ALTER TABLE groq_keys ADD COLUMN project_group TEXT NOT NULL DEFAULT 'default';
+      ALTER TABLE groq_keys ADD COLUMN org_source TEXT NOT NULL DEFAULT 'manual';
+      ALTER TABLE groq_keys ADD COLUMN plan_tier TEXT NOT NULL DEFAULT 'free';
+      ALTER TABLE groq_keys ADD COLUMN allow_paid_usage INTEGER NOT NULL DEFAULT 0;
+
+      ALTER TABLE groq_usage ADD COLUMN project_group TEXT NOT NULL DEFAULT 'default';
+      ALTER TABLE groq_usage ADD COLUMN task_type TEXT NOT NULL DEFAULT 'routine';
+
+      ALTER TABLE groq_quotas ADD COLUMN rpd_source TEXT NOT NULL DEFAULT 'estimated';
+      ALTER TABLE groq_quotas ADD COLUMN tpm_source TEXT NOT NULL DEFAULT 'estimated';
+      ALTER TABLE groq_quotas ADD COLUMN last_rate_limit_dimension TEXT;
+
+      CREATE INDEX IF NOT EXISTS idx_groq_usage_org_model_created
+        ON groq_usage(org_group, model_id, created_at);
+      CREATE INDEX IF NOT EXISTS idx_groq_usage_org_proj_model
+        ON groq_usage(org_group, project_group, model_id);
+
+      CREATE TABLE IF NOT EXISTS groq_model_limits (
+        id TEXT PRIMARY KEY,
+        scope_key TEXT NOT NULL,
+        org_group TEXT,
+        project_group TEXT,
+        model_id TEXT NOT NULL,
+        tpm INTEGER,
+        tpd INTEGER,
+        rpm INTEGER,
+        rpd INTEGER,
+        itpm INTEGER,
+        otpm INTEGER,
+        is_paid_model INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL,
+        UNIQUE(scope_key, model_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS groq_model_catalog (
+        model_id TEXT PRIMARY KEY,
+        owned_by TEXT NOT NULL,
+        context_window INTEGER NOT NULL,
+        tier TEXT NOT NULL,
+        active INTEGER NOT NULL DEFAULT 1,
+        is_paid INTEGER NOT NULL DEFAULT 0,
+        unavailable_reason TEXT,
+        last_checked_at TEXT NOT NULL
+      );
+    `,
+  },
+  {
+    version: 4,
+    name: 'groq_quotas_unreconciled_post_confirm_usage',
+    sql: `
+      ALTER TABLE groq_quotas ADD COLUMN rpd_unreconciled_requests INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE groq_quotas ADD COLUMN tpm_unreconciled_tokens INTEGER NOT NULL DEFAULT 0;
+    `,
+  },
 ];

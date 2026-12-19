@@ -1,6 +1,6 @@
 import type { TaskRecord, TaskType } from '../../shared/types';
 import type { AppRepositories } from '../db/repositories';
-import { GroqQuotaExhaustedError } from '../groq/manager';
+import { GroqPaidCallsBlockedError, GroqQuotaExhaustedError } from '../groq/manager';
 
 export class DailyApplicationLimitError extends Error {
   constructor(
@@ -251,6 +251,17 @@ export class PersistentTaskQueue {
           autoResume
             ? `Tarefa "${task.type}" pausada por cota Groq. Retomada automática agendada para ${err.resumeAt}.`
             : `Tarefa "${task.type}" pausada por cota Groq (retomada automática desativada; aguardando liberação manual).`
+        );
+      } else if (err instanceof GroqPaidCallsBlockedError) {
+        // Paid calls blocked by policy: NEVER retry automatically; fail immediately
+        this.repos.updateTaskStatus(task.id, 'failed', {
+          attempts: task.attempts + 1,
+          lastError: err.message,
+        });
+        this.repos.addLog(
+          'warn',
+          'queue',
+          `Tarefa "${task.type}" interrompida imediatamente (sem retentativas): chamadas pagas não autorizadas.`
         );
       } else if (err instanceof DailyApplicationLimitError) {
         // Daily application limit is NOT a failure: preserve attempts and defer until next local day
