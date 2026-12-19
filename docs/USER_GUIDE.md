@@ -10,23 +10,31 @@
 
 ## 2. Configuração inicial (passo a passo)
 
-1. **APIs & Modelos:** cadastre pelo menos uma chave da API do Groq (`gsk_...`) e informe o nome da organização. O aplicativo valida a chave automaticamente, lista os modelos disponíveis e protege a chave com o **Windows DPAPI**.
-2. **Perfil & Currículo:** clique em **Importar PDF / DOCX**, selecione seu currículo e depois clique em **Estruturar com IA (Groq)**. Revise os campos extraídos, ajuste cargos desejados, modalidades (remoto/híbrido/presencial), regimes (CLT/PJ) e critérios eliminatórios, e clique em **Salvar Perfil**.
-3. **Configurações:** escolha o modo de operação:
-   - **Manual:** busca, analisa e recomenda oportunidades; você se candidata manualmente.
-   - **Assistido (padrão recomendado):** o agente preenche os formulários, anexa currículo, gera carta personalizada e **aguarda sua aprovação** antes de clicar em Enviar.
-   - **Autônomo:** disponível apenas se você ativar o modo autônomo **e** autorizar explicitamente cada plataforma compatível (como Greenhouse, Lever ou Ashby).
+1. **APIs & Modelos:**
+   - Cadastre uma ou mais chaves da API do Groq (`gsk_...`) e informe o grupo/organização correspondente. O aplicativo valida a chave, descobre os modelos disponíveis e protege a chave com o **Windows DPAPI**.
+   - Selecione os modelos para tarefas simples, padrão e complexas e configure a ordem de **modelos alternativos (fallback)**. Clique em **Salvar e Validar na API Groq** para confirmar a disponibilidade de cada modelo nas suas chaves ativas.
+2. **Perfil & Currículo:**
+   - Clique em **Importar PDF / DOCX**, selecione seu currículo e depois clique em **Estruturar com IA (Groq)**.
+   - Revise e edite dados pessoais, **portfólio**, **experiências**, **formação acadêmica**, **idiomas**, **certificações**, **moeda salarial (BRL/USD/EUR/GBP)**, preferências e critérios eliminatórios, e clique em **Salvar Perfil**.
+3. **Configurações:**
+   - Escolha o modo de operação:
+     - **Manual:** busca, analisa e recomenda oportunidades; você se candidata manualmente.
+     - **Assistido (padrão recomendado):** o agente preenche os formulários, anexa currículo, gera carta personalizada e **aguarda sua aprovação** antes de clicar em Enviar.
+     - **Autônomo:** disponível apenas se você ativar o modo autônomo **e** autorizar explicitamente cada plataforma compatível (como Greenhouse, Lever ou Ashby).
+   - Configure se deseja **retomar tarefas automaticamente após renovação de cota Groq** (`autoResumeAfterQuota`). Se desativar, tarefas pausadas por cota podem ser retomadas manualmente pelo botão no Dashboard.
 4. **Execução:** clique em **Buscar agora** para um ciclo imediato ou em **Iniciar** para operação contínua em segundo plano.
 
 ## 3. Bandeja do sistema e notificações
 
 - Ao fechar a janela principal (com a opção ativada em Configurações), o aplicativo minimiza para a **bandeja do Windows** mantendo buscas e tarefas em segundo plano.
-- Você receberá notificações nativas do Windows quando houver novas vagas compatíveis, candidaturas prontas para aprovação, confirmações registradas ou solicitações de intervenção humana (CAPTCHA, testes técnicos, perguntas novas ou declarações legais).
+- Você receberá notificações nativas do Windows quando houver novas vagas compatíveis, candidaturas prontas para aprovação, confirmações registradas ou solicitações de intervenção humana (CAPTCHA, testes técnicos ativos, avaliações comportamentais ativas, perguntas novas ou declarações legais obrigatórias).
 
 ## 4. Privacidade e controle de dados
 
 - Todos os dados ficam armazenados localmente em `%APPDATA%\Busca Vagas\busca-vagas-data\`.
-- Em **Configurações -> Privacidade**, você pode exportar todo o seu histórico em JSON ou excluir permanentemente todos os dados locais.
+- Em **Configurações -> Privacidade**, você pode:
+  - **Exportar dados locais (JSON):** salva seu perfil, vagas, histórico e memória Q&A (sem exportar chaves ou tokens secretos).
+  - **Excluir todos os dados locais:** interrompe tarefas ativas, fecha sessões abertas do navegador e apaga banco local, chaves Groq, tokens de plataformas, currículos importados/adaptados, evidências e sessões autenticadas. Caso algum arquivo esteja em uso no Windows e cause exclusão parcial, o aplicativo informa exatamente quais itens não puderam ser removidos.
 
 ## 5. Desinstalação
 

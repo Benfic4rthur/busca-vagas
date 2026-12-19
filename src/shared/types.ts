@@ -108,6 +108,21 @@ export interface GroqModelInfo {
   active: boolean;
 }
 
+export interface GroqModelValidationItem {
+  modelId: string;
+  available: boolean;
+  supportedKeyLabels: string[];
+  reason: string | null;
+}
+
+export interface PurgeResult {
+  ok: boolean;
+  partial: boolean;
+  removedItems: string[];
+  failedItems: Array<{ target: string; error: string }>;
+  message: string;
+}
+
 export interface GroqQuotaState {
   orgGroup: string;
   modelId: string;

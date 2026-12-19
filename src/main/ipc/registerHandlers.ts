@@ -7,13 +7,14 @@ import {
   JobsFilterSchema,
   ResolveInterventionSchema,
   SavePlatformSchema,
+  SaveProfileSchema,
   SaveQaSchema,
   SaveSettingsSchema,
   ToggleKeySchema,
   UpdateJobStatusSchema,
+  ValidateModelsSchema,
 } from '../../shared/ipc';
 import { isSafeHttpUrl } from '../../shared/security';
-import type { ProfessionalProfile } from '../../shared/types';
 import type { AppRepositories } from '../db/repositories';
 import type { GroqManager } from '../groq/manager';
 import type { JobAgentOrchestrator } from '../orchestrator/orchestrator';
@@ -36,6 +37,9 @@ export function registerIpcHandlers(deps: {
     orchestrator.triggerSearchNow();
     return { ok: true };
   });
+  ipcMain.handle(IPC_CHANNELS.AGENT_RESUME_QUOTA_TASKS, () => ({
+    resumed: orchestrator.resumeQuotaPausedTasks(),
+  }));
   ipcMain.handle(IPC_CHANNELS.AGENT_ANALYZE_JOB, async (_, rawId: unknown) => {
     const jobId = IdSchema.parse(rawId);
     await orchestrator.analyzeSingleJob(jobId);
@@ -64,11 +68,12 @@ export function registerIpcHandlers(deps: {
     return { ok: true };
   });
 
-  // Profile & Resume
+  // Profile & Resume (strict Zod allowlist — renderer cannot inject file paths or rawText)
   ipcMain.handle(IPC_CHANNELS.PROFILE_GET, () => orchestrator.profileService.getProfile());
-  ipcMain.handle(IPC_CHANNELS.PROFILE_SAVE, (_, patch: Partial<ProfessionalProfile>) =>
-    orchestrator.profileService.saveProfile(patch)
-  );
+  ipcMain.handle(IPC_CHANNELS.PROFILE_SAVE, (_, raw: unknown) => {
+    const validatedPatch = SaveProfileSchema.parse(raw);
+    return orchestrator.profileService.saveProfile(validatedPatch);
+  });
   ipcMain.handle(IPC_CHANNELS.PROFILE_IMPORT_RESUME_DIALOG, async () => {
     const win = getWindow();
     const res = await dialog.showOpenDialog(win ?? undefined!, {
@@ -117,6 +122,10 @@ export function registerIpcHandlers(deps: {
   });
   ipcMain.handle(IPC_CHANNELS.GROQ_LIST_MODELS, () => groq.listAvailableModels());
   ipcMain.handle(IPC_CHANNELS.GROQ_REFRESH_MODELS, () => groq.refreshAllModels());
+  ipcMain.handle(IPC_CHANNELS.GROQ_VALIDATE_MODELS, (_, raw: unknown) => {
+    const parsed = raw ? ValidateModelsSchema.parse(raw) : {};
+    return groq.validateConfiguredModels(parsed.models, parsed.refreshRemote ?? true);
+  });
   ipcMain.handle(IPC_CHANNELS.GROQ_GET_QUOTAS, () => groq.listQuotas());
   ipcMain.handle(IPC_CHANNELS.GROQ_GET_USAGE, () => groq.getUsageSummary());
 
@@ -187,10 +196,15 @@ export function registerIpcHandlers(deps: {
     return { cancelled: false, filePath: saveRes.filePath };
   });
 
-  ipcMain.handle(IPC_CHANNELS.DATA_PURGE_ALL, () => {
-    orchestrator.stop();
-    repos.purgeAllUserData();
-    repos.addLog('warn', 'privacy', 'Todos os dados locais foram excluídos por solicitação do usuário.');
-    return { ok: true };
+  ipcMain.handle(IPC_CHANNELS.DATA_PURGE_ALL, async () => {
+    const result = await orchestrator.purgeAllLocalData();
+    repos.addLog(
+      result.partial ? 'error' : 'warn',
+      'privacy',
+      result.partial
+        ? `Exclusão parcial de dados locais: ${result.failedItems.map((f) => f.target).join(', ')}.`
+        : 'Todos os dados locais, credenciais, currículos, evidências e sessões foram excluídos por solicitação do usuário.'
+    );
+    return result;
   });
 }

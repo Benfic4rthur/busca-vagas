@@ -147,11 +147,22 @@ export const DashboardPage: React.FC<Props> = ({
               <div className="kpi-meta">{usage?.totalRequests ?? 0} requisições</div>
             </div>
           </div>
-          {agentStatus.nextQuotaResumeAt && (
-            <div className="alert alert-warning">
-              <Clock size={14} style={{ verticalAlign: 'middle', marginRight: 6 }} />
-              Retomada automática após renovação da cota prevista para{' '}
-              {new Date(agentStatus.nextQuotaResumeAt).toLocaleTimeString('pt-BR')}.
+          {agentStatus.pausedQuotaTasks > 0 && (
+            <div className="alert alert-warning space-between">
+              <div>
+                <Clock size={14} style={{ verticalAlign: 'middle', marginRight: 6 }} />
+                {agentStatus.pausedQuotaTasks} tarefa(s) pausada(s) por cota Groq
+                {agentStatus.nextQuotaResumeAt
+                  ? ` (renovação prevista: ${new Date(agentStatus.nextQuotaResumeAt).toLocaleTimeString('pt-BR')})`
+                  : ''}
+                .
+              </div>
+              <button
+                className="btn btn-sm"
+                onClick={() => void getApi().resumeQuotaTasks()}
+              >
+                Retomar agora
+              </button>
             </div>
           )}
           {metrics && metrics.byPlatform.length > 0 && (

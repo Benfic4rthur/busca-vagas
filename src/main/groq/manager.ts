@@ -1,6 +1,7 @@
 import type {
   GroqApiKeyRecord,
   GroqModelInfo,
+  GroqModelValidationItem,
   GroqQuotaState,
   GroqTaskComplexity,
   GroqUsageSummary,
@@ -10,6 +11,7 @@ import {
   GroqClient,
   GroqHttpError,
   type GroqChatMessage,
+  type GroqRateLimitDimension,
   type GroqRateLimitHeaders,
 } from './client';
 import { classifyGroqModel, estimateTokens } from './modelCatalog';
@@ -135,6 +137,57 @@ export class GroqManager {
     return this.listAvailableModels();
   }
 
+  /**
+   * Validates configured primary + fallback models against active Groq API keys.
+   */
+  async validateConfiguredModels(
+    modelIds?: string[],
+    refreshRemote = true
+  ): Promise<GroqModelValidationItem[]> {
+    if (refreshRemote) {
+      await this.refreshAllModels();
+    }
+    const settings = this.repos.getSettings();
+    const targets = Array.from(
+      new Set(
+        (modelIds && modelIds.length > 0
+          ? modelIds
+          : [
+              settings.modelSimple,
+              settings.modelStandard,
+              settings.modelComplex,
+              ...settings.fallbackModels,
+            ]
+        )
+          .map((m) => m.trim())
+          .filter(Boolean)
+      )
+    );
+
+    const activeValidKeys = this.repos.listGroqKeys().filter((k) => k.isActive && k.isValid);
+    if (activeValidKeys.length === 0) {
+      return targets.map((modelId) => ({
+        modelId,
+        available: false,
+        supportedKeyLabels: [],
+        reason: 'Nenhuma chave Groq ativa e validada para confirmar disponibilidade na API.',
+      }));
+    }
+
+    return targets.map((modelId) => {
+      const supported = activeValidKeys.filter((k) => k.availableModels.includes(modelId));
+      return {
+        modelId,
+        available: supported.length > 0,
+        supportedKeyLabels: supported.map((k) => k.label),
+        reason:
+          supported.length > 0
+            ? null
+            : 'Modelo não encontrado na lista /models retornada pelas chaves Groq ativas.',
+      };
+    });
+  }
+
   listQuotas(): GroqQuotaState[] {
     return this.repos.listGroqQuotas();
   }
@@ -205,7 +258,8 @@ export class GroqManager {
     orgGroup: string,
     modelId: string,
     headers: GroqRateLimitHeaders,
-    isRateLimitError: boolean
+    isRateLimitError: boolean,
+    dimension: GroqRateLimitDimension = 'unknown'
   ): string | null {
     const now = Date.now();
     const resetReqAt =
@@ -217,24 +271,42 @@ export class GroqManager {
         ? new Date(now + headers.resetTokensSeconds * 1000).toISOString()
         : null;
 
+    let remainingRequests = headers.remainingRequests;
+    let remainingTokens = headers.remainingTokens;
+
+    if (isRateLimitError) {
+      // Respect exact Groq headers; only infer 0 on the specific dimension hit when header is absent
+      if ((dimension === 'requests' || dimension === 'both') && remainingRequests === null) {
+        remainingRequests = 0;
+      }
+      if ((dimension === 'tokens' || dimension === 'both') && remainingTokens === null) {
+        remainingTokens = 0;
+      }
+    }
+
     let cooldownUntil: string | null = null;
     if (isRateLimitError) {
-      const waitSec =
-        headers.retryAfterSeconds ??
-        headers.resetTokensSeconds ??
-        headers.resetRequestsSeconds ??
-        60;
-      cooldownUntil = new Date(now + Math.max(5, waitSec) * 1000).toISOString();
+      let waitSec: number | null = headers.retryAfterSeconds;
+      if (waitSec === null) {
+        if (dimension === 'tokens') {
+          waitSec = headers.resetTokensSeconds ?? headers.resetRequestsSeconds;
+        } else if (dimension === 'requests') {
+          waitSec = headers.resetRequestsSeconds ?? headers.resetTokensSeconds;
+        } else {
+          waitSec = headers.resetTokensSeconds ?? headers.resetRequestsSeconds;
+        }
+      }
+      cooldownUntil = new Date(now + Math.max(5, waitSec ?? 60) * 1000).toISOString();
     }
 
     this.repos.upsertGroqQuota({
       orgGroup,
       modelId,
       limitRequests: headers.limitRequests,
-      remainingRequests: isRateLimitError ? 0 : headers.remainingRequests,
+      remainingRequests,
       resetRequestsAt: resetReqAt,
       limitTokens: headers.limitTokens,
-      remainingTokens: headers.remainingTokens,
+      remainingTokens,
       resetTokensAt: resetTokAt,
       cooldownUntil,
       updatedAt: new Date(now).toISOString(),
@@ -279,8 +351,9 @@ export class GroqManager {
     let earliestResumeMs: number | null = null;
     let lastNonQuotaError: string | null = null;
 
-    // Group keys by orgGroup so we respect Groq's organization-shared quota ceilings
-    const seenOrgModel = new Set<string>();
+    // Track org+model pairs that hit organization-level rate limits (429) in this call.
+    // Individual key auth failures (401/403) must NOT block other healthy keys in the same orgGroup.
+    const rateLimitedOrgModel = new Set<string>();
 
     for (const modelId of candidateModels) {
       for (const key of activeKeys) {
@@ -289,10 +362,11 @@ export class GroqManager {
         }
 
         const pairKey = `${key.orgGroup}::${modelId}`;
-        if (seenOrgModel.has(pairKey)) continue;
+        if (rateLimitedOrgModel.has(pairKey)) continue;
 
         const avail = this.isCandidateAvailable(key.orgGroup, modelId, estimated, nowMs);
         if (!avail.available) {
+          rateLimitedOrgModel.add(pairKey);
           if (avail.waitUntilMs !== null) {
             earliestResumeMs =
               earliestResumeMs === null
@@ -304,8 +378,6 @@ export class GroqManager {
 
         const rawKey = this.repos.getDecryptedGroqKey(key.id);
         if (!rawKey) continue;
-
-        seenOrgModel.add(pairKey);
 
         try {
           const response = await this.client.chatCompletion({
@@ -350,7 +422,14 @@ export class GroqManager {
             });
 
             if (err.isRateLimit) {
-              const cd = this.persistRateLimits(key.orgGroup, modelId, err.rateLimits, true);
+              rateLimitedOrgModel.add(pairKey);
+              const cd = this.persistRateLimits(
+                key.orgGroup,
+                modelId,
+                err.rateLimits,
+                true,
+                err.rateLimitDimension
+              );
               if (cd) {
                 const cdMs = Date.parse(cd);
                 earliestResumeMs =
@@ -359,18 +438,19 @@ export class GroqManager {
               this.repos.addLog(
                 'warn',
                 'groq',
-                `Rate limit atingido na org "${key.orgGroup}" / modelo "${modelId}". Tentando alternativa.`,
-                { details: { cooldownUntil: cd } }
+                `Rate limit (${err.rateLimitDimension}) atingido na org "${key.orgGroup}" / modelo "${modelId}". Tentando alternativa.`,
+                { details: { cooldownUntil: cd, dimension: err.rateLimitDimension } }
               );
               continue;
             }
 
             if (err.isAuthError) {
+              // Individual key failed authentication: invalidate only this key and allow failover to sibling keys in the same orgGroup
               this.repos.updateGroqKeyValidation(key.id, false, key.availableModels, err.message);
               this.repos.addLog(
                 'error',
                 'groq',
-                `Chave "${key.label}" falhou na autenticação e foi marcada como inválida.`
+                `Chave "${key.label}" falhou na autenticação (${err.statusCode}) e foi marcada como inválida; tentando outra credencial.`
               );
               lastNonQuotaError = err.message;
               continue;

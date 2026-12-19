@@ -4,6 +4,7 @@ import { chromium, type BrowserContext, type Page } from 'playwright-core';
 import type {
   ApplicationEvidence,
   ApplicationRecord,
+  InterventionReason,
   JobRecord,
   OperationMode,
   PlatformId,
@@ -11,11 +12,13 @@ import type {
 } from '../../shared/types';
 import { isSafeHttpUrl } from '../../shared/security';
 import type { AppRepositories } from '../db/repositories';
+import { isManagedResumePath } from '../security/pathGuard';
 import { ApplicationContentGenerator } from './contentGenerator';
 import {
   detectBlockingIntervention,
   inspectApplicationPage,
   type InspectedField,
+  type PageInspection,
 } from './domInspector';
 
 export interface ApplyExecutionResult {
@@ -24,20 +27,69 @@ export interface ApplyExecutionResult {
   interventionTitle?: string;
 }
 
+const AFFIRMATIVE_REGEX = /^(sim|s|yes|y|true|1|aceito|concordo|autorizo|confirmo|marcar|ok)$/i;
+const NEGATIVE_REGEX = /^(n[ãa]o|n|no|false|0|recuso|discordo|n[ãa]o aceito|cancelar)$/i;
+
+function normalizeText(value: string): string {
+  return value
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 /**
  * Playwright-based application agent:
  * - Uses structured DOM + accessibility tree inspection (never blind pixel coordinates)
  * - Runs in background without taking over global mouse/keyboard
- * - Reuses persistent authenticated browser profiles per platform
+ * - Serializes persistent browser profile access per platform (mutex with guaranteed release)
+ * - Enforces managed resume path origin before file upload
  * - Respects Manual / Assisted (approval gate before submit) / Autonomous modes
- * - Verifies actual submission confirmation & records visual + URL evidence
+ * - Requires contextual post-submit evidence (never confirms before clicking submit)
  */
 export class PlaywrightApplicationAgent {
+  private readonly platformLockTails = new Map<PlatformId, Promise<void>>();
+  private readonly activeContexts = new Set<BrowserContext>();
+
   constructor(
     private readonly repos: AppRepositories,
     private readonly contentGenerator: ApplicationContentGenerator,
     private readonly storageDir: string
   ) {}
+
+  /**
+   * Serializes access to the persistent Chromium profile directory per platform.
+   * Always releases the lock in `finally`, even on errors or cancellations.
+   */
+  async withPlatformLock<T>(platform: PlatformId, fn: () => Promise<T>): Promise<T> {
+    const previous = this.platformLockTails.get(platform) ?? Promise.resolve();
+    let releaseCurrent!: () => void;
+    const currentGate = new Promise<void>((resolve) => {
+      releaseCurrent = resolve;
+    });
+    const nextTail = previous.then(() => currentGate);
+    this.platformLockTails.set(platform, nextTail);
+
+    await previous;
+    try {
+      return await fn();
+    } finally {
+      releaseCurrent();
+      if (this.platformLockTails.get(platform) === nextTail) {
+        this.platformLockTails.delete(platform);
+      }
+    }
+  }
+
+  /**
+   * Immediately closes all active Playwright browser contexts (used on shutdown and data purge).
+   */
+  async closeAllActiveContexts(): Promise<void> {
+    const contexts = Array.from(this.activeContexts);
+    this.activeContexts.clear();
+    await Promise.allSettled(contexts.map((ctx) => ctx.close().catch(() => {})));
+  }
 
   private async launchPersistentContext(
     platform: PlatformId,
@@ -60,10 +112,12 @@ export class PlaywrightApplicationAgent {
 
     for (const channel of channels) {
       try {
-        return await chromium.launchPersistentContext(profileDir, {
+        const ctx = await chromium.launchPersistentContext(profileDir, {
           ...commonOpts,
           ...(channel ? { channel } : {}),
         });
+        this.activeContexts.add(ctx);
+        return ctx;
       } catch (err) {
         lastError = err;
       }
@@ -80,6 +134,18 @@ export class PlaywrightApplicationAgent {
    * Executes preparation (and submission if approved or authorized autonomous mode).
    */
   async runApplication(params: {
+    job: JobRecord;
+    profile: ProfessionalProfile;
+    mode: OperationMode;
+    submitApproved: boolean;
+    headless?: boolean;
+  }): Promise<ApplyExecutionResult> {
+    return this.withPlatformLock(params.job.platform, () =>
+      this.runApplicationSerialized(params)
+    );
+  }
+
+  private async runApplicationSerialized(params: {
     job: JobRecord;
     profile: ProfessionalProfile;
     mode: OperationMode;
@@ -117,7 +183,7 @@ export class PlaywrightApplicationAgent {
     const coverLetter =
       existing?.coverLetter ?? (await this.contentGenerator.generateCoverLetter(job, profile));
     const tailoredResumePath =
-      existing?.tailoredResumePath && fs.existsSync(existing.tailoredResumePath)
+      existing?.tailoredResumePath && isManagedResumePath(existing.tailoredResumePath, this.storageDir)
         ? existing.tailoredResumePath
         : this.contentGenerator.generateTailoredResumeFile(job, profile);
 
@@ -136,57 +202,86 @@ export class PlaywrightApplicationAgent {
 
     try {
       await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
-      await page.waitForTimeout(600);
+      await page.waitForTimeout(500);
 
       const filledFields: Record<string, string> = { ...(existing?.filledFields ?? {}) };
       const visitedSignatures = new Set<string>();
-      const maxSteps = 8;
+      const maxSteps = 10;
 
       for (let step = 0; step < maxSteps; step++) {
         const inspection = await inspectApplicationPage(page);
 
-        // Already confirmed?
-        if (inspection.confirmationText) {
-          const evidence = await this.captureEvidence(page, job.id, inspection.confirmationText, Object.keys(filledFields).length);
-          appRecord = this.repos.createOrUpdateApplication({
-            job,
-            mode,
-            status: 'confirmed',
-            filledFields,
-            evidence,
-            errorMessage: null,
-            submittedAt: new Date().toISOString(),
-          });
-          this.repos.updateJobStatus(job.id, 'applied');
-          return { application: appRecord, needsIntervention: false };
-        }
+        // NOTE (Security / Anti-false-positive):
+        // We NEVER mark an application as confirmed BEFORE clicking the actual submit button,
+        // because job descriptions frequently contain phrases like "obrigado por se candidatar".
 
-        // Check CAPTCHA, login wall, technical test, behavioral assessment, legal consent
+        // Check CAPTCHA, login wall, active technical test, active behavioral assessment, legal consent
         const blocker = detectBlockingIntervention(inspection);
         if (blocker) {
-          this.repos.createIntervention({
-            jobId: job.id,
-            applicationId: appRecord.id,
-            platform: job.platform,
-            reason: blocker.reason,
-            title: blocker.title,
-            question: blocker.question,
-            pageUrl: inspection.url,
-          });
-          const evidence = await this.captureEvidence(page, job.id, null, Object.keys(filledFields).length);
-          appRecord = this.repos.createOrUpdateApplication({
-            job,
-            mode,
-            status: 'awaiting_intervention',
-            filledFields,
-            evidence,
-            errorMessage: blocker.title,
-          });
-          this.repos.updateJobStatus(job.id, 'awaiting_intervention');
-          this.repos.addLog('warn', 'apply', `${blocker.title} em "${job.title}".`, {
-            platform: job.platform,
-          });
-          return { application: appRecord, needsIntervention: true, interventionTitle: blocker.title };
+          if (blocker.reason === 'legal_consent') {
+            // Check if the user already resolved this specific legal consent for THIS job
+            const resolvedConsent = this.repos.findResolvedIntervention(job.id, 'legal_consent', {
+              fieldSelector: blocker.fieldSelector,
+              question: blocker.question,
+            });
+
+            if (resolvedConsent?.userAnswer) {
+              const consentField = inspection.fields.find(
+                (f) => f.isSensitiveLegal && f.required
+              );
+              if (NEGATIVE_REGEX.test(resolvedConsent.userAnswer.trim())) {
+                const evidence = await this.captureEvidence(
+                  page,
+                  job.id,
+                  null,
+                  Object.keys(filledFields).length
+                );
+                appRecord = this.repos.createOrUpdateApplication({
+                  job,
+                  mode,
+                  status: 'cancelled',
+                  filledFields,
+                  evidence,
+                  errorMessage: 'Candidatura cancelada: consentimento legal obrigatório recusado pelo usuário.',
+                });
+                this.repos.updateJobStatus(job.id, 'discarded', 'Consentimento legal recusado pelo usuário.');
+                return { application: appRecord, needsIntervention: false };
+              }
+              if (consentField) {
+                const applied = await this.applyFieldInteraction(
+                  page,
+                  consentField,
+                  resolvedConsent.userAnswer.trim()
+                );
+                if (applied) {
+                  filledFields[consentField.label || consentField.name || 'consentimento'] =
+                    resolvedConsent.userAnswer.trim();
+                }
+              }
+              // Continue filling the remaining fields on this step without recreating the intervention
+            } else {
+              return await this.escalateIntervention(page, job, appRecord, mode, filledFields, {
+                reason: blocker.reason,
+                title: blocker.title,
+                question: blocker.question,
+                fieldSelector: blocker.fieldSelector,
+                pageUrl: inspection.url,
+              });
+            }
+          } else {
+            // CAPTCHA / login / active technical test / active behavioral assessment remain human-only
+            const previouslyResolved = this.repos.findResolvedIntervention(job.id, blocker.reason);
+            const questionSuffix = previouslyResolved
+              ? ' (Observação: o bloqueio ainda continua visível na página após a tentativa anterior.)'
+              : '';
+            return await this.escalateIntervention(page, job, appRecord, mode, filledFields, {
+              reason: blocker.reason,
+              title: blocker.title,
+              question: `${blocker.question}${questionSuffix}`,
+              fieldSelector: blocker.fieldSelector,
+              pageUrl: inspection.url,
+            });
+          }
         }
 
         // If this is a job landing page with an "Apply" entry button and no form fields yet, click it
@@ -218,26 +313,101 @@ export class PlaywrightApplicationAgent {
         const unresolvedRequired: InspectedField[] = [];
 
         for (const field of inspection.fields) {
+          const fieldKey = field.label || field.name || field.placeholder || field.id;
+
           if (field.isSensitiveLegal) {
-            if (field.required) unresolvedRequired.push(field);
+            // Handle already-resolved sensitive consent or escalate if required and not yet answered
+            const resolvedConsent = this.repos.findResolvedIntervention(job.id, 'legal_consent', {
+              fieldSelector: field.logicalKey,
+              question: field.label || field.name,
+            });
+            if (resolvedConsent?.userAnswer) {
+              if (NEGATIVE_REGEX.test(resolvedConsent.userAnswer.trim())) {
+                if (field.required) {
+                  const evidence = await this.captureEvidence(
+                    page,
+                    job.id,
+                    null,
+                    Object.keys(filledFields).length
+                  );
+                  appRecord = this.repos.createOrUpdateApplication({
+                    job,
+                    mode,
+                    status: 'cancelled',
+                    filledFields,
+                    evidence,
+                    errorMessage: 'Consentimento legal obrigatório recusado pelo usuário.',
+                  });
+                  this.repos.updateJobStatus(job.id, 'discarded', 'Consentimento legal recusado.');
+                  return { application: appRecord, needsIntervention: false };
+                }
+                continue;
+              }
+              const ok = await this.applyFieldInteraction(page, field, resolvedConsent.userAnswer.trim());
+              if (ok) {
+                filledFields[fieldKey || 'consentimento'] = resolvedConsent.userAnswer.trim();
+              } else if (field.required) {
+                unresolvedRequired.push(field);
+              }
+            } else if (field.required) {
+              unresolvedRequired.push(field);
+            }
             continue;
           }
 
-          const fieldKey = field.label || field.name || field.placeholder || field.id;
           if (field.type === 'file') {
-            const resumeToAttach =
-              profile.resumeFilePath && fs.existsSync(profile.resumeFilePath)
-                ? profile.resumeFilePath
-                : tailoredResumePath;
-            if (resumeToAttach && fs.existsSync(resumeToAttach)) {
+            const resumeToAttach = this.selectVerifiedResumePath(profile, tailoredResumePath);
+            if (resumeToAttach) {
               await page.locator(field.selector).first().setInputFiles(resumeToAttach);
               filledFields[fieldKey || 'curriculo'] = path.basename(resumeToAttach);
-              stepMappings[field.selector] = 'file:resume';
+              stepMappings[field.logicalKey] = 'file:resume';
+            } else if (field.required) {
+              unresolvedRequired.push(field);
             }
             continue;
           }
 
           if (field.type === 'checkbox') {
+            if (field.value === 'true') {
+              filledFields[fieldKey] = 'checked';
+              continue;
+            }
+            if (!field.required) continue;
+
+            const resolved = await this.resolveBooleanFieldValue(field, job);
+            if (resolved && AFFIRMATIVE_REGEX.test(resolved.trim())) {
+              await page.locator(field.selector).first().check({ timeout: 10000 });
+              filledFields[fieldKey] = 'Sim';
+              stepMappings[field.logicalKey] = fieldKey;
+            } else {
+              unresolvedRequired.push(field);
+            }
+            continue;
+          }
+
+          if (field.type === 'radio') {
+            if (field.value && field.value.trim().length > 0) {
+              filledFields[fieldKey] = field.value;
+              continue;
+            }
+            const resolved = await this.resolveFieldValue(
+              field,
+              profile,
+              job,
+              coverLetter,
+              knownMappings[field.logicalKey]
+            );
+            if (!resolved) {
+              if (field.required) unresolvedRequired.push(field);
+              continue;
+            }
+            const applied = await this.applyFieldInteraction(page, field, resolved);
+            if (applied) {
+              filledFields[fieldKey] = resolved;
+              stepMappings[field.logicalKey] = fieldKey;
+            } else if (field.required) {
+              unresolvedRequired.push(field);
+            }
             continue;
           }
 
@@ -251,7 +421,7 @@ export class PlaywrightApplicationAgent {
             profile,
             job,
             coverLetter,
-            knownMappings[field.selector]
+            knownMappings[field.logicalKey]
           );
 
           if (!resolved) {
@@ -259,23 +429,12 @@ export class PlaywrightApplicationAgent {
             continue;
           }
 
-          if (field.tag === 'select') {
-            const matchedOption = field.options.find(
-              (o) =>
-                o.value.toLowerCase() === resolved.toLowerCase() ||
-                o.text.toLowerCase().includes(resolved.toLowerCase())
-            );
-            if (matchedOption) {
-              await page.locator(field.selector).first().selectOption(matchedOption.value);
-              filledFields[fieldKey] = matchedOption.text || matchedOption.value;
-              stepMappings[field.selector] = fieldKey;
-            } else if (field.required) {
-              unresolvedRequired.push(field);
-            }
-          } else {
-            await page.locator(field.selector).first().fill(resolved);
+          const applied = await this.applyFieldInteraction(page, field, resolved);
+          if (applied) {
             filledFields[fieldKey] = resolved;
-            stepMappings[field.selector] = fieldKey;
+            stepMappings[field.logicalKey] = fieldKey;
+          } else if (field.required) {
+            unresolvedRequired.push(field);
           }
         }
 
@@ -291,47 +450,54 @@ export class PlaywrightApplicationAgent {
         // If any required question could not be answered with high confidence, ask the user!
         if (unresolvedRequired.length > 0) {
           const firstMissing = unresolvedRequired[0];
-          const qText = firstMissing.label || firstMissing.name || 'Campo obrigatório desconhecido';
-          this.repos.createIntervention({
-            jobId: job.id,
-            applicationId: appRecord.id,
-            platform: job.platform,
+          const baseLabel =
+            firstMissing.label || firstMissing.name || 'Campo obrigatório desconhecido';
+          const optionsHint =
+            firstMissing.options.length > 0
+              ? ` (Opções: ${firstMissing.options.map((o) => o.text || o.value).filter(Boolean).join(', ')})`
+              : '';
+          const qText = `${baseLabel}${optionsHint}`;
+
+          return await this.escalateIntervention(page, job, appRecord, mode, filledFields, {
             reason: firstMissing.isSensitiveLegal ? 'legal_consent' : 'unknown_question',
-            title: 'Informação necessária para preencher formulário',
+            title: firstMissing.isSensitiveLegal
+              ? 'Declaração legal ou consentimento sensível'
+              : 'Informação necessária para preencher formulário',
             question: qText,
-            fieldSelector: firstMissing.selector,
+            fieldSelector: firstMissing.logicalKey,
             pageUrl: inspection.url,
           });
-          const evidence = await this.captureEvidence(page, job.id, null, Object.keys(filledFields).length);
-          appRecord = this.repos.createOrUpdateApplication({
-            job,
-            mode,
-            status: 'awaiting_intervention',
-            filledFields,
-            evidence,
-            errorMessage: `Aguardando resposta para: ${qText}`,
-          });
-          this.repos.updateJobStatus(job.id, 'awaiting_intervention');
-          return {
-            application: appRecord,
-            needsIntervention: true,
-            interventionTitle: `Pergunta pendente: ${qText}`,
-          };
         }
 
-        // Next step button vs final submit button
+        // Multi-step navigation ("Próximo" / "Avançar" / "Continuar")
         const nextBtn = inspection.buttons.find((b) => b.role === 'next');
         const submitBtn = inspection.buttons.find((b) => b.role === 'submit');
 
         if (nextBtn && !submitBtn) {
           await page.locator(nextBtn.selector).first().click({ timeout: 10000 });
+          await page.waitForLoadState('domcontentloaded').catch(() => {});
           await page.waitForTimeout(500);
+
+          const afterNext = await inspectApplicationPage(page);
+          if (
+            afterNext.stepSignature === inspection.stepSignature &&
+            afterNext.validationErrors.length > 0
+          ) {
+            throw new Error(
+              `Erros de validação ao avançar etapa: ${afterNext.validationErrors.join('; ')}`
+            );
+          }
           continue;
         }
 
         // Final submit gate: in Assisted mode (without explicit approval), STOP before submitting!
         if (!canAutoSubmit) {
-          const evidence = await this.captureEvidence(page, job.id, null, Object.keys(filledFields).length);
+          const evidence = await this.captureEvidence(
+            page,
+            job.id,
+            null,
+            Object.keys(filledFields).length
+          );
           appRecord = this.repos.createOrUpdateApplication({
             job,
             mode,
@@ -355,6 +521,14 @@ export class PlaywrightApplicationAgent {
           throw new Error('Botão de envio final não identificado com segurança no formulário.');
         }
 
+        // Snapshot pre-submit state to prevent false-positive confirmations
+        const preSubmitState = {
+          url: inspection.url,
+          stepSignature: inspection.stepSignature,
+          fieldCount: inspection.fields.length,
+          confirmationMatches: new Set(inspection.confirmationMatches),
+        };
+
         this.repos.createOrUpdateApplication({
           job,
           mode,
@@ -367,15 +541,25 @@ export class PlaywrightApplicationAgent {
         await page.waitForTimeout(800);
 
         const postInspection = await inspectApplicationPage(page);
-        if (postInspection.validationErrors.length > 0 && !postInspection.confirmationText) {
+        if (postInspection.validationErrors.length > 0) {
           throw new Error(
             `Erros de validação reportados pela plataforma: ${postInspection.validationErrors.join('; ')}`
           );
         }
 
-        // Never consider confirmed without clear platform confirmation evidence
-        if (!postInspection.confirmationText) {
-          const evidence = await this.captureEvidence(page, job.id, null, Object.keys(filledFields).length);
+        const verifiedConfirmation = this.verifyPostSubmitConfirmation(
+          preSubmitState,
+          postInspection
+        );
+
+        // Never consider confirmed without contextual post-submit confirmation evidence
+        if (!verifiedConfirmation) {
+          const evidence = await this.captureEvidence(
+            page,
+            job.id,
+            null,
+            Object.keys(filledFields).length
+          );
           appRecord = this.repos.createOrUpdateApplication({
             job,
             mode,
@@ -383,7 +567,7 @@ export class PlaywrightApplicationAgent {
             filledFields,
             evidence,
             errorMessage:
-              'Envio clicado, mas a plataforma não exibiu evidência conclusiva de confirmação da candidatura.',
+              'Envio clicado, mas a plataforma não exibiu evidência contextual conclusiva de confirmação pós-envio.',
           });
           this.repos.updateJobStatus(job.id, 'failed');
           return { application: appRecord, needsIntervention: false };
@@ -392,7 +576,7 @@ export class PlaywrightApplicationAgent {
         const evidence = await this.captureEvidence(
           page,
           job.id,
-          postInspection.confirmationText,
+          verifiedConfirmation,
           Object.keys(filledFields).length
         );
         appRecord = this.repos.createOrUpdateApplication({
@@ -408,7 +592,7 @@ export class PlaywrightApplicationAgent {
         this.repos.addLog(
           'decision',
           'apply',
-          `Candidatura confirmada para "${job.title}" @ ${job.company}. Evidência: "${postInspection.confirmationText}".`,
+          `Candidatura confirmada para "${job.title}" @ ${job.company}. Evidência: "${verifiedConfirmation}".`,
           { platform: job.platform, details: { finalUrl: evidence.finalUrl } }
         );
         return { application: appRecord, needsIntervention: false };
@@ -431,8 +615,183 @@ export class PlaywrightApplicationAgent {
       });
       return { application: appRecord, needsIntervention: false };
     } finally {
+      this.activeContexts.delete(context);
       await context.close().catch(() => {});
     }
+  }
+
+  /**
+   * Ensures a confirmation text is genuinely linked to the post-submit transition
+   * rather than pre-existing copy in the job description.
+   */
+  private verifyPostSubmitConfirmation(
+    pre: {
+      url: string;
+      stepSignature: string;
+      fieldCount: number;
+      confirmationMatches: Set<string>;
+    },
+    post: PageInspection
+  ): string | null {
+    if (!post.confirmationText) return null;
+
+    const urlChanged = post.url !== pre.url;
+    const formDisappeared = pre.fieldCount > 0 && post.fields.length === 0;
+    const stepChanged = post.stepSignature !== pre.stepSignature;
+    const newConfirmationAppeared = post.confirmationMatches.some(
+      (m) => !pre.confirmationMatches.has(m)
+    );
+
+    if (newConfirmationAppeared) {
+      return post.confirmationText;
+    }
+    if (urlChanged && (formDisappeared || stepChanged)) {
+      return post.confirmationText;
+    }
+    if (formDisappeared) {
+      return post.confirmationText;
+    }
+    return null;
+  }
+
+  /**
+   * Validates resume file origin strictly against managed directories before attaching to a web form.
+   */
+  private selectVerifiedResumePath(
+    profile: ProfessionalProfile,
+    tailoredResumePath: string
+  ): string | null {
+    if (profile.resumeFilePath) {
+      if (isManagedResumePath(profile.resumeFilePath, this.storageDir)) {
+        return profile.resumeFilePath;
+      }
+      this.repos.addLog(
+        'warn',
+        'security',
+        'Tentativa de anexar currículo fora do diretório gerenciado do aplicativo bloqueada; utilizando currículo adaptado gerado localmente.'
+      );
+    }
+
+    if (isManagedResumePath(tailoredResumePath, this.storageDir)) {
+      return tailoredResumePath;
+    }
+    return null;
+  }
+
+  private async applyFieldInteraction(
+    page: Page,
+    field: InspectedField,
+    value: string
+  ): Promise<boolean> {
+    if (field.type === 'checkbox') {
+      if (AFFIRMATIVE_REGEX.test(value.trim())) {
+        await page.locator(field.selector).first().check({ timeout: 10000 });
+        return true;
+      }
+      if (NEGATIVE_REGEX.test(value.trim())) {
+        await page.locator(field.selector).first().uncheck({ timeout: 10000 });
+        return true;
+      }
+      return false;
+    }
+
+    if (field.type === 'radio') {
+      const normVal = normalizeText(value);
+      const matched = field.options.find(
+        (o) =>
+          normalizeText(o.value) === normVal ||
+          normalizeText(o.text) === normVal ||
+          (normVal.length >= 2 && normalizeText(o.text).includes(normVal)) ||
+          (normalizeText(o.text).length >= 2 && normVal.includes(normalizeText(o.text)))
+      );
+      if (!matched || !matched.selector) return false;
+      await page.locator(matched.selector).first().check({ timeout: 10000 });
+      return true;
+    }
+
+    if (field.tag === 'select') {
+      const normVal = normalizeText(value);
+      const matchedOption = field.options.find(
+        (o) =>
+          normalizeText(o.value) === normVal ||
+          normalizeText(o.text) === normVal ||
+          (normVal.length >= 2 && normalizeText(o.text).includes(normVal))
+      );
+      if (!matchedOption) return false;
+      await page.locator(field.selector).first().selectOption(matchedOption.value);
+      return true;
+    }
+
+    await page.locator(field.selector).first().fill(value);
+    return true;
+  }
+
+  private async escalateIntervention(
+    page: Page,
+    job: JobRecord,
+    appRecord: ApplicationRecord,
+    mode: OperationMode,
+    filledFields: Record<string, string>,
+    input: {
+      reason: InterventionReason;
+      title: string;
+      question: string;
+      fieldSelector?: string | null;
+      pageUrl: string;
+    }
+  ): Promise<ApplyExecutionResult> {
+    this.repos.createIntervention({
+      jobId: job.id,
+      applicationId: appRecord.id,
+      platform: job.platform,
+      reason: input.reason,
+      title: input.title,
+      question: input.question,
+      fieldSelector: input.fieldSelector ?? null,
+      pageUrl: input.pageUrl,
+    });
+    const evidence = await this.captureEvidence(page, job.id, null, Object.keys(filledFields).length);
+    const updatedApp = this.repos.createOrUpdateApplication({
+      job,
+      mode,
+      status: 'awaiting_intervention',
+      filledFields,
+      evidence,
+      errorMessage: input.title,
+    });
+    this.repos.updateJobStatus(job.id, 'awaiting_intervention');
+    this.repos.addLog('warn', 'apply', `${input.title} em "${job.title}".`, {
+      platform: job.platform,
+    });
+    return {
+      application: updatedApp,
+      needsIntervention: true,
+      interventionTitle: input.title,
+    };
+  }
+
+  private async resolveBooleanFieldValue(
+    field: InspectedField,
+    job: JobRecord
+  ): Promise<string | null> {
+    const jobResolved = this.repos.findResolvedIntervention(job.id, 'unknown_question', {
+      fieldSelector: field.logicalKey,
+      question: field.label || field.name,
+    });
+    if (jobResolved?.userAnswer?.trim()) {
+      return jobResolved.userAnswer.trim();
+    }
+
+    if (field.label.trim()) {
+      const qaHit = this.repos.findMatchingQaAnswer(field.label.trim());
+      if (qaHit?.answer?.trim()) return qaHit.answer.trim();
+    }
+    if (field.name.trim()) {
+      const qaByName = this.repos.findMatchingQaAnswer(field.name.trim());
+      if (qaByName?.answer?.trim()) return qaByName.answer.trim();
+    }
+
+    return null;
   }
 
   private async resolveFieldValue(
@@ -442,15 +801,32 @@ export class PlaywrightApplicationAgent {
     coverLetter: string,
     hintedLabel?: string
   ): Promise<string | null> {
+    // 0. Check job-specific resolved intervention first (handles saveToMemory = false cleanly)
+    const jobResolved = this.repos.findResolvedIntervention(job.id, 'unknown_question', {
+      fieldSelector: field.logicalKey,
+      question: field.label || field.name,
+    });
+    if (jobResolved?.userAnswer?.trim()) {
+      return jobResolved.userAnswer.trim();
+    }
+
     const descriptor = `${hintedLabel ?? ''} ${field.label} ${field.name} ${field.placeholder}`.trim();
-    if (/(carta de apresenta[çc][ãa]o|cover letter|sobre voc[êe]|mensagem ao recrutador|por que deseja)/i.test(descriptor)) {
+    if (
+      /(carta de apresenta[çc][ãa]o|cover letter|sobre voc[êe]|mensagem ao recrutador|por que deseja)/i.test(
+        descriptor
+      )
+    ) {
       return coverLetter;
     }
     if (field.type === 'email' && profile.email) return profile.email;
     if (field.type === 'tel' && profile.phone) return profile.phone;
 
     if (field.label.trim()) {
-      const byLabel = await this.contentGenerator.answerCustomQuestion(field.label.trim(), profile, job);
+      const byLabel = await this.contentGenerator.answerCustomQuestion(
+        field.label.trim(),
+        profile,
+        job
+      );
       if (byLabel?.answer) return byLabel.answer;
     }
 

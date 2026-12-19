@@ -8,6 +8,7 @@ import type {
   DashboardMetrics,
   GroqApiKeyRecord,
   GroqModelInfo,
+  GroqModelValidationItem,
   GroqQuotaState,
   GroqUsageSummary,
   InterventionRecord,
@@ -16,6 +17,7 @@ import type {
   PlatformConfig,
   PlatformId,
   ProfessionalProfile,
+  PurgeResult,
   QaMemoryItem,
   TaskRecord,
 } from '../shared/types';
@@ -27,6 +29,7 @@ export interface BuscaVagasBridge {
   pauseAgent: () => Promise<AgentRuntimeStatus>;
   stopAgent: () => Promise<AgentRuntimeStatus>;
   runSearchNow: () => Promise<{ ok: boolean }>;
+  resumeQuotaTasks: () => Promise<{ resumed: number }>;
   analyzeJob: (jobId: string) => Promise<{ ok: boolean }>;
   prepareApply: (jobId: string) => Promise<{ ok: boolean }>;
   approveSubmit: (jobId: string) => Promise<{ ok: boolean }>;
@@ -58,6 +61,7 @@ export interface BuscaVagasBridge {
   deleteGroqKey: (id: string) => Promise<{ ok: boolean }>;
   listGroqModels: () => Promise<GroqModelInfo[]>;
   refreshGroqModels: () => Promise<GroqModelInfo[]>;
+  validateGroqModels: (input?: { models?: string[]; refreshRemote?: boolean }) => Promise<GroqModelValidationItem[]>;
   getGroqQuotas: () => Promise<GroqQuotaState[]>;
   getGroqUsage: () => Promise<GroqUsageSummary>;
 
@@ -91,7 +95,7 @@ export interface BuscaVagasBridge {
   listLogs: () => Promise<ActivityLogRecord[]>;
   listTasks: () => Promise<TaskRecord[]>;
   exportUserData: () => Promise<{ cancelled: boolean; filePath?: string }>;
-  purgeAllUserData: () => Promise<{ ok: boolean }>;
+  purgeAllUserData: () => Promise<PurgeResult>;
 
   onAgentStatus: (cb: (status: AgentRuntimeStatus) => void) => () => void;
   onActivityLog: (cb: (log: ActivityLogRecord) => void) => () => void;
@@ -105,6 +109,7 @@ const api: BuscaVagasBridge = {
   pauseAgent: () => ipcRenderer.invoke(IPC_CHANNELS.AGENT_PAUSE),
   stopAgent: () => ipcRenderer.invoke(IPC_CHANNELS.AGENT_STOP),
   runSearchNow: () => ipcRenderer.invoke(IPC_CHANNELS.AGENT_RUN_SEARCH_NOW),
+  resumeQuotaTasks: () => ipcRenderer.invoke(IPC_CHANNELS.AGENT_RESUME_QUOTA_TASKS),
   analyzeJob: (jobId) => ipcRenderer.invoke(IPC_CHANNELS.AGENT_ANALYZE_JOB, jobId),
   prepareApply: (jobId) => ipcRenderer.invoke(IPC_CHANNELS.AGENT_PREPARE_APPLY, jobId),
   approveSubmit: (jobId) => ipcRenderer.invoke(IPC_CHANNELS.AGENT_APPROVE_SUBMIT, jobId),
@@ -126,6 +131,7 @@ const api: BuscaVagasBridge = {
   deleteGroqKey: (id) => ipcRenderer.invoke(IPC_CHANNELS.GROQ_DELETE_KEY, id),
   listGroqModels: () => ipcRenderer.invoke(IPC_CHANNELS.GROQ_LIST_MODELS),
   refreshGroqModels: () => ipcRenderer.invoke(IPC_CHANNELS.GROQ_REFRESH_MODELS),
+  validateGroqModels: (input) => ipcRenderer.invoke(IPC_CHANNELS.GROQ_VALIDATE_MODELS, input),
   getGroqQuotas: () => ipcRenderer.invoke(IPC_CHANNELS.GROQ_GET_QUOTAS),
   getGroqUsage: () => ipcRenderer.invoke(IPC_CHANNELS.GROQ_GET_USAGE),
 

@@ -28,17 +28,39 @@ export interface GroqChatResponse {
   statusCode: number;
 }
 
+export type GroqRateLimitDimension = 'tokens' | 'requests' | 'both' | 'unknown';
+
 export class GroqHttpError extends Error {
   constructor(
     message: string,
     public readonly statusCode: number,
     public readonly rateLimits: GroqRateLimitHeaders,
     public readonly isRateLimit: boolean,
-    public readonly isAuthError: boolean
+    public readonly isAuthError: boolean,
+    public readonly rateLimitDimension: GroqRateLimitDimension = 'unknown'
   ) {
     super(message);
     this.name = 'GroqHttpError';
   }
+}
+
+export function classifyRateLimitDimension(
+  headers: GroqRateLimitHeaders,
+  bodyText: string
+): GroqRateLimitDimension {
+  const tokenZero = headers.remainingTokens !== null && headers.remainingTokens <= 0;
+  const reqZero = headers.remainingRequests !== null && headers.remainingRequests <= 0;
+  if (tokenZero && reqZero) return 'both';
+  if (tokenZero) return 'tokens';
+  if (reqZero) return 'requests';
+
+  const lower = bodyText.toLowerCase();
+  const mentionsTokens = /\b(tpm|tpd|tokens per minute|tokens per day|token limit)\b/.test(lower);
+  const mentionsReqs = /\b(rpm|rpd|requests per minute|requests per day|request limit)\b/.test(lower);
+  if (mentionsTokens && mentionsReqs) return 'both';
+  if (mentionsTokens) return 'tokens';
+  if (mentionsReqs) return 'requests';
+  return 'unknown';
 }
 
 /**
@@ -109,12 +131,14 @@ export class GroqClient {
       const rateLimits = extractRateLimitHeaders(res.headers);
       if (!res.ok) {
         const bodyText = await res.text().catch(() => '');
+        const isRateLimit = res.status === 429;
         throw new GroqHttpError(
           `Erro HTTP ${res.status} ao consultar modelos Groq: ${bodyText.slice(0, 200)}`,
           res.status,
           rateLimits,
-          res.status === 429,
-          res.status === 401 || res.status === 403
+          isRateLimit,
+          res.status === 401 || res.status === 403,
+          isRateLimit ? classifyRateLimitDimension(rateLimits, bodyText) : 'unknown'
         );
       }
 
@@ -172,12 +196,14 @@ export class GroqClient {
       const rateLimits = extractRateLimitHeaders(res.headers);
       if (!res.ok) {
         const bodyText = await res.text().catch(() => '');
+        const isRateLimit = res.status === 429;
         throw new GroqHttpError(
           `Groq API HTTP ${res.status}: ${bodyText.slice(0, 240)}`,
           res.status,
           rateLimits,
-          res.status === 429,
-          res.status === 401 || res.status === 403
+          isRateLimit,
+          res.status === 401 || res.status === 403,
+          isRateLimit ? classifyRateLimitDimension(rateLimits, bodyText) : 'unknown'
         );
       }
 

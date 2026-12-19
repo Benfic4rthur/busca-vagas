@@ -4,9 +4,11 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { SqliteDatabase } from '../../src/main/db/database';
 import { AppRepositories } from '../../src/main/db/repositories';
+import { GroqManager } from '../../src/main/groq/manager';
+import { JobAgentOrchestrator } from '../../src/main/orchestrator/orchestrator';
 import { SecretStore } from '../../src/main/security/secretStore';
 
-describe('SQLite Persistence, Secret Encryption & Privacy (Export/Purge)', () => {
+describe('SQLite Persistence, Secret Encryption & Full/Partial Privacy Purge', () => {
   let tmpDir: string;
   let dbPath: string;
 
@@ -63,6 +65,59 @@ describe('SQLite Persistence, Secret Encryption & Privacy (Export/Purge)', () =>
     expect(repos2.listQaMemory()).toHaveLength(0);
 
     db2.close();
+  });
+
+  it('purgeAllLocalData removes platform tokens, resumes, evidence, browser profiles, and reports partial failures', async () => {
+    const db = new SqliteDatabase(dbPath);
+    await db.open();
+    const repos = new AppRepositories(db, new SecretStore(tmpDir, false));
+    const groq = new GroqManager(repos);
+    const orch = new JobAgentOrchestrator(repos, groq, tmpDir);
+
+    // Seed sensitive data in DB + disk
+    repos.saveProfile({ fullName: 'Arthur Benfica' });
+    repos.addGroqKey('K1', 'org1', 'gsk_secret_to_delete_1234567890');
+    repos.savePlatform('gupy', { enabled: true }, 'bearer_secret_gupy_token_12345');
+
+    const resumesDir = path.join(tmpDir, 'resumes');
+    const tailoredDir = path.join(tmpDir, 'tailored-resumes');
+    const evidenceDir = path.join(tmpDir, 'evidence');
+    const profilesDir = path.join(tmpDir, 'browser-profiles', 'gupy');
+    for (const d of [resumesDir, tailoredDir, evidenceDir, profilesDir]) {
+      fs.mkdirSync(d, { recursive: true });
+      fs.writeFileSync(path.join(d, 'sample.dat'), 'sensitive-data');
+    }
+
+    // 1. Complete purge removes everything cleanly
+    const fullRes = await orch.purgeAllLocalData();
+    expect(fullRes.ok).toBe(true);
+    expect(fullRes.partial).toBe(false);
+    expect(fullRes.failedItems).toHaveLength(0);
+
+    expect(repos.getProfile().fullName).toBe('');
+    expect(repos.listGroqKeys()).toHaveLength(0);
+    expect(repos.getPlatform('gupy')?.authToken).toBeNull();
+    expect(repos.getPlatform('gupy')?.config.hasAuthToken).toBe(false);
+    expect(fs.existsSync(resumesDir)).toBe(false);
+    expect(fs.existsSync(tailoredDir)).toBe(false);
+    expect(fs.existsSync(evidenceDir)).toBe(false);
+    expect(fs.existsSync(path.join(tmpDir, 'browser-profiles'))).toBe(false);
+
+    // 2. Partial purge failure MUST be explicitly surfaced to the user
+    fs.mkdirSync(evidenceDir, { recursive: true });
+    fs.writeFileSync(path.join(evidenceDir, 'locked.png'), 'png');
+    const partialRes = await orch.purgeAllLocalData((targetPath) => {
+      if (targetPath.endsWith('evidence')) {
+        throw new Error('EBUSY: arquivo em uso');
+      }
+      fs.rmSync(targetPath, { recursive: true, force: true });
+    });
+    expect(partialRes.ok).toBe(false);
+    expect(partialRes.partial).toBe(true);
+    expect(partialRes.failedItems.some((f) => f.target === 'evidencias_candidaturas')).toBe(true);
+    expect(partialRes.message).toMatch(/exclusão parcial/i);
+
+    db.close();
   });
 
   it('prevents overwriting a confirmed application (duplicate submission protection)', async () => {

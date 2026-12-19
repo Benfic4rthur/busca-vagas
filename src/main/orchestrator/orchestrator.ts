@@ -1,9 +1,12 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import type {
   ActivityLogRecord,
   AgentRunState,
   AgentRuntimeStatus,
   PlatformId,
+  PurgeResult,
 } from '../../shared/types';
 import type { AppRepositories } from '../db/repositories';
 import type { GroqManager } from '../groq/manager';
@@ -45,7 +48,7 @@ export class JobAgentOrchestrator extends EventEmitter {
   constructor(
     private readonly repos: AppRepositories,
     private readonly groq: GroqManager,
-    storageDir: string,
+    private readonly storageDir: string,
     private readonly fetchImpl: typeof fetch = fetch
   ) {
     super();
@@ -179,6 +182,120 @@ export class JobAgentOrchestrator extends EventEmitter {
     this.log('info', 'orchestrator', 'Execução interrompida pelo usuário.');
     this.emitStatus();
     return this.getStatus();
+  }
+
+  /**
+   * Stops scheduling, closes any active Playwright browser contexts, and waits
+   * for in-flight tasks to settle cleanly (used during app shutdown and full data purge).
+   */
+  async stopAndDrain(timeoutMs = 8000): Promise<boolean> {
+    this.runState = 'stopping';
+    this.currentAction = 'Encerrando tarefas em execução...';
+    if (this.schedulerTimer) {
+      clearInterval(this.schedulerTimer);
+      this.schedulerTimer = null;
+    }
+    this.taskQueue.stop();
+    this.emitStatus();
+
+    await this.playwrightAgent.closeAllActiveContexts();
+    const drained = await this.taskQueue.waitUntilIdle(timeoutMs);
+
+    this.runState = 'idle';
+    this.currentPlatform = null;
+    this.currentAction = 'Parado';
+    this.emitStatus();
+    return drained;
+  }
+
+  resumeQuotaPausedTasks(): number {
+    const resumed = this.taskQueue.resumeQuotaPausedTasks();
+    this.emitStatus();
+    this.emitDataUpdated();
+    return resumed;
+  }
+
+  /**
+   * Completely removes local personal data:
+   * - Stops active tasks and closes open browser sessions
+   * - Clears all SQLite tables including platform auth tokens, Groq keys, profile, jobs, logs
+   * - Deletes imported resumes, tailored resumes, screenshots/evidence, browser profiles, and fallback key file
+   * Reports any partial deletion failures explicitly to the caller/user.
+   */
+  async purgeAllLocalData(
+    removePathFn: (targetPath: string) => void = (p) =>
+      fs.rmSync(p, { recursive: true, force: true })
+  ): Promise<PurgeResult> {
+    const removedItems: string[] = [];
+    const failedItems: Array<{ target: string; error: string }> = [];
+
+    const drained = await this.stopAndDrain(8000);
+    if (!drained) {
+      failedItems.push({
+        target: 'tarefas_ativas',
+        error: 'Algumas tarefas não finalizaram dentro do tempo limite de encerramento.',
+      });
+    } else {
+      removedItems.push('tarefas_e_navegadores_encerrados');
+    }
+
+    try {
+      this.repos.purgeAllUserData();
+      removedItems.push('banco_sqlite_e_credenciais');
+    } catch (err) {
+      failedItems.push({
+        target: 'banco_sqlite',
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+
+    const diskTargets: Array<{ label: string; fullPath: string }> = [
+      { label: 'curriculos_importados', fullPath: path.join(this.storageDir, 'resumes') },
+      { label: 'curriculos_adaptados', fullPath: path.join(this.storageDir, 'tailored-resumes') },
+      { label: 'evidencias_candidaturas', fullPath: path.join(this.storageDir, 'evidence') },
+      { label: 'sessoes_autenticadas_navegador', fullPath: path.join(this.storageDir, 'browser-profiles') },
+      { label: 'chave_fallback_local', fullPath: path.join(this.storageDir, '.local-vault.key') },
+    ];
+
+    for (const target of diskTargets) {
+      if (!fs.existsSync(target.fullPath)) continue;
+      try {
+        removePathFn(target.fullPath);
+        if (fs.existsSync(target.fullPath)) {
+          failedItems.push({
+            target: target.label,
+            error: 'Arquivo ou diretório permaneceu no disco após tentativa de remoção.',
+          });
+        } else {
+          removedItems.push(target.label);
+        }
+      } catch (err) {
+        failedItems.push({
+          target: target.label,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+
+    this.todayAnalyzed = 0;
+    this.lastCycleAt = null;
+    this.emitStatus();
+    this.emitDataUpdated();
+
+    const partial = failedItems.length > 0;
+    const message = partial
+      ? `Exclusão parcial concluída: ${failedItems.length} item(ns) não puderam ser removidos (${failedItems
+          .map((f) => `${f.target}: ${f.error}`)
+          .join('; ')}). Feche outros processos e tente novamente.`
+      : 'Todos os dados pessoais, tokens de plataformas, chaves Groq, currículos, evidências e sessões autenticadas foram excluídos com sucesso.';
+
+    return {
+      ok: !partial,
+      partial,
+      removedItems,
+      failedItems,
+      message,
+    };
   }
 
   triggerSearchNow(): void {

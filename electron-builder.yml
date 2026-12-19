@@ -9,6 +9,13 @@ files:
   - dist-electron/**/*
   - node_modules/sql.js/dist/sql-wasm.wasm
   - package.json
+extraResources:
+  - from: build/icon.png
+    to: assets/icon.png
+  - from: build/tray.png
+    to: assets/tray.png
+  - from: build/icon.ico
+    to: assets/icon.ico
 asar: true
 asarUnpack:
   - node_modules/sql.js/dist/sql-wasm.wasm

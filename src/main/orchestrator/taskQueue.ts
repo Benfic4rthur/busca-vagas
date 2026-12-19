@@ -7,10 +7,10 @@ export type TaskHandler = (task: TaskRecord) => Promise<void>;
 /**
  * Persistent SQLite-backed task queue with:
  * - Concurrency limits
- * - Controlled exponential backoff retries
- * - Automatic suspension & resumption when Groq quotas deplete (zero progress loss)
- * - Unproductive loop detection
- * - Crash / restart recovery
+ * - Controlled exponential backoff retries (strictly separate from quota pauses)
+ * - Automatic or manual suspension & resumption when Groq quotas deplete (respects autoResumeAfterQuota)
+ * - Unproductive loop detection based exclusively on consecutive failures (never penalizes healthy recurring runs)
+ * - Crash / restart recovery and graceful draining on stop
  */
 export class PersistentTaskQueue {
   private readonly handlers = new Map<TaskType, TaskHandler>();
@@ -18,7 +18,8 @@ export class PersistentTaskQueue {
   private isPaused = false;
   private isStopped = true;
   private pollTimer: ReturnType<typeof setInterval> | null = null;
-  private readonly recentTaskSignatures: string[] = [];
+  private readonly consecutiveFailureCounts = new Map<string, number>();
+  private readonly activeExecutions = new Set<Promise<void>>();
 
   constructor(
     private readonly repos: AppRepositories,
@@ -42,7 +43,7 @@ export class PersistentTaskQueue {
   }
 
   enqueue(type: TaskType, payload: Record<string, unknown>, maxAttempts = 3): TaskRecord {
-    // Prevent duplicate identical pending tasks in the queue
+    // Prevent duplicate identical active/pending tasks in the queue
     const sig = `${type}:${JSON.stringify(payload)}`;
     const existing = this.repos
       .listTasks(200)
@@ -87,6 +88,29 @@ export class PersistentTaskQueue {
     this.onStateChange?.();
   }
 
+  async waitUntilIdle(timeoutMs = 8000): Promise<boolean> {
+    if (this.activeExecutions.size === 0) return true;
+    const allDone = Promise.allSettled(Array.from(this.activeExecutions)).then(() => true);
+    const timer = new Promise<boolean>((resolve) => setTimeout(() => resolve(false), timeoutMs));
+    return Promise.race([allDone, timer]);
+  }
+
+  resumeQuotaPausedTasks(): number {
+    const count = this.repos.resumeQuotaPausedTasks();
+    if (count > 0) {
+      this.repos.addLog(
+        'info',
+        'queue',
+        `${count} tarefa(s) pausada(s) por cota Groq foram retomadas manualmente.`
+      );
+      this.onStateChange?.();
+      if (!this.isStopped && !this.isPaused) {
+        void this.tick();
+      }
+    }
+    return count;
+  }
+
   getStats(): {
     runningCount: number;
     pendingCount: number;
@@ -117,11 +141,13 @@ export class PersistentTaskQueue {
     const maxConcurrency = Math.max(1, settings.maxConcurrentTasks);
 
     while (this.runningCount < maxConcurrency && !this.isStopped && !this.isPaused) {
-      const task = this.repos.claimNextDueTask();
+      const task = this.repos.claimNextDueTask(settings.autoResumeAfterQuota);
       if (!task) break;
       this.runningCount++;
       this.onStateChange?.();
-      void this.executeTask(task);
+      const exec = this.executeTask(task);
+      this.activeExecutions.add(exec);
+      void exec.finally(() => this.activeExecutions.delete(exec));
     }
   }
 
@@ -129,21 +155,39 @@ export class PersistentTaskQueue {
    * Executes a single due task synchronously (useful for deterministic unit tests).
    */
   async processNextOnce(): Promise<boolean> {
-    const task = this.repos.claimNextDueTask();
+    const settings = this.repos.getSettings();
+    const task = this.repos.claimNextDueTask(settings.autoResumeAfterQuota);
     if (!task) return false;
     this.runningCount++;
-    await this.executeTask(task);
+    const exec = this.executeTask(task);
+    this.activeExecutions.add(exec);
+    try {
+      await exec;
+    } finally {
+      this.activeExecutions.delete(exec);
+    }
     return true;
   }
 
+  /**
+   * Only flags an unproductive loop when the exact same task signature has failed
+   * repeatedly (5+ consecutive non-quota failures without a single success).
+   * Successful recurring runs (e.g. scheduled job searches) reset the counter to 0.
+   */
   private detectUnproductiveLoop(task: TaskRecord): boolean {
     const sig = `${task.type}:${JSON.stringify(task.payload)}`;
-    this.recentTaskSignatures.push(sig);
-    if (this.recentTaskSignatures.length > 20) {
-      this.recentTaskSignatures.shift();
-    }
-    const repeats = this.recentTaskSignatures.filter((s) => s === sig).length;
-    return repeats >= 5;
+    return (this.consecutiveFailureCounts.get(sig) ?? 0) >= 5;
+  }
+
+  private recordSignatureSuccess(task: TaskRecord): void {
+    const sig = `${task.type}:${JSON.stringify(task.payload)}`;
+    this.consecutiveFailureCounts.delete(sig);
+  }
+
+  private recordSignatureFailure(task: TaskRecord): void {
+    const sig = `${task.type}:${JSON.stringify(task.payload)}`;
+    const prev = this.consecutiveFailureCounts.get(sig) ?? 0;
+    this.consecutiveFailureCounts.set(sig, prev + 1);
   }
 
   private async executeTask(task: TaskRecord): Promise<void> {
@@ -159,7 +203,7 @@ export class PersistentTaskQueue {
 
     if (this.detectUnproductiveLoop(task)) {
       this.repos.updateTaskStatus(task.id, 'failed', {
-        lastError: 'Loop improdutivo detectado: tarefa interrompida automaticamente.',
+        lastError: 'Loop improdutivo detectado após falhas consecutivas: tarefa interrompida automaticamente.',
       });
       this.repos.addLog('warn', 'queue', `Loop improdutivo interrompido para tarefa ${task.type}.`);
       this.runningCount = Math.max(0, this.runningCount - 1);
@@ -169,35 +213,46 @@ export class PersistentTaskQueue {
 
     try {
       await handler(task);
+      this.recordSignatureSuccess(task);
       this.repos.updateTaskStatus(task.id, 'completed', { lastError: null });
     } catch (err) {
       if (err instanceof GroqQuotaExhaustedError) {
-        // Preserve task & auto-resume once quota window resets
+        // Quota exhaustion is NOT an error attempt: preserve attempts counter and pause cleanly
+        const autoResume = this.repos.getSettings().autoResumeAfterQuota;
         this.repos.updateTaskStatus(task.id, 'paused_quota', {
+          attempts: task.attempts,
           nextRunAt: err.resumeAt,
           lastError: err.message,
         });
         this.repos.addLog(
           'warn',
           'queue',
-          `Tarefa "${task.type}" pausada por cota Groq. Retomada automática agendada para ${err.resumeAt}.`
+          autoResume
+            ? `Tarefa "${task.type}" pausada por cota Groq. Retomada automática agendada para ${err.resumeAt}.`
+            : `Tarefa "${task.type}" pausada por cota Groq (retomada automática desativada; aguardando liberação manual).`
         );
       } else {
+        this.recordSignatureFailure(task);
+        const nextAttempts = task.attempts + 1;
         const message = err instanceof Error ? err.message : String(err);
-        if (task.attempts < task.maxAttempts) {
-          const backoffSeconds = Math.min(300, Math.pow(2, task.attempts) * 10);
+        if (nextAttempts < task.maxAttempts) {
+          const backoffSeconds = Math.min(300, Math.pow(2, nextAttempts) * 10);
           const nextRun = new Date(Date.now() + backoffSeconds * 1000).toISOString();
           this.repos.updateTaskStatus(task.id, 'pending', {
+            attempts: nextAttempts,
             nextRunAt: nextRun,
-            lastError: `Tentativa ${task.attempts}/${task.maxAttempts} falhou: ${message}`,
+            lastError: `Tentativa ${nextAttempts}/${task.maxAttempts} falhou: ${message}`,
           });
           this.repos.addLog(
             'warn',
             'queue',
-            `Tarefa "${task.type}" reagendada em ${backoffSeconds}s (tentativa ${task.attempts}/${task.maxAttempts}): ${message}`
+            `Tarefa "${task.type}" reagendada em ${backoffSeconds}s (tentativa ${nextAttempts}/${task.maxAttempts}): ${message}`
           );
         } else {
-          this.repos.updateTaskStatus(task.id, 'failed', { lastError: message });
+          this.repos.updateTaskStatus(task.id, 'failed', {
+            attempts: nextAttempts,
+            lastError: message,
+          });
           this.repos.addLog('error', 'queue', `Tarefa "${task.type}" falhou definitivamente: ${message}`);
         }
       }

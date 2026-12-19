@@ -21,7 +21,10 @@ import { SecretStore } from './security/secretStore';
 let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let isQuitting = false;
+let shutdownInProgress = false;
+let shutdownComplete = false;
 let db: SqliteDatabase | null = null;
+let reposRef: AppRepositories | null = null;
 let orchestrator: JobAgentOrchestrator | null = null;
 
 // Enforce single instance on Windows
@@ -30,24 +33,53 @@ if (!gotLock) {
   app.quit();
 } else {
   app.on('second-instance', () => {
-    if (mainWindow) {
-      if (mainWindow.isMinimized()) mainWindow.restore();
-      mainWindow.show();
-      mainWindow.focus();
-    }
+    showOrRecreateMainWindow();
   });
 }
 
-function resolveAssetPath(filename: string): string {
-  const candidates = [
-    path.join(process.cwd(), 'build', filename),
-    path.join(__dirname, '..', '..', 'build', filename),
-    path.join(process.resourcesPath || '', filename),
-  ];
+export function resolveAssetPath(filename: string): string {
+  const candidates = app.isPackaged
+    ? [
+        path.join(process.resourcesPath || '', 'assets', filename),
+        path.join(process.resourcesPath || '', filename),
+        path.join(app.getAppPath(), 'build', filename),
+      ]
+    : [
+        path.join(app.getAppPath(), 'build', filename),
+        path.join(__dirname, '..', '..', 'build', filename),
+        path.join(process.cwd(), 'build', filename),
+        path.join(process.resourcesPath || '', 'assets', filename),
+      ];
+
   for (const c of candidates) {
     if (c && fs.existsSync(c)) return c;
   }
   return candidates[0];
+}
+
+function safeSendToWindow(channel: string, ...args: unknown[]): void {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  const wc = mainWindow.webContents;
+  if (!wc || wc.isDestroyed()) return;
+  try {
+    wc.send(channel, ...args);
+  } catch {
+    // Window was torn down concurrently
+  }
+}
+
+function showOrRecreateMainWindow(): void {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
+    return;
+  }
+  if (reposRef && !isQuitting) {
+    mainWindow = createWindow(reposRef);
+    mainWindow.show();
+    mainWindow.focus();
+  }
 }
 
 function createWindow(repos: AppRepositories): BrowserWindow {
@@ -81,8 +113,7 @@ function createWindow(repos: AppRepositories): BrowserWindow {
 
   win.webContents.on('will-navigate', (event, url) => {
     const devUrl = process.env.VITE_DEV_SERVER_URL;
-    const isAllowed =
-      (devUrl && url.startsWith(devUrl)) || url.startsWith('file://');
+    const isAllowed = (devUrl && url.startsWith(devUrl)) || url.startsWith('file://');
     if (!isAllowed) {
       event.preventDefault();
       if (isSafeHttpUrl(url)) void shell.openExternal(url);
@@ -93,13 +124,22 @@ function createWindow(repos: AppRepositories): BrowserWindow {
     const settings = repos.getSettings();
     if (!isQuitting && settings.minimizeToTray) {
       event.preventDefault();
-      win.hide();
+      if (!win.isDestroyed()) {
+        win.hide();
+      }
       if (settings.notificationsEnabled && Notification.isSupported()) {
         new Notification({
           title: 'Busca Vagas continua em segundo plano',
           body: 'O aplicativo foi minimizado para a bandeja do Windows. Clique no ícone para reabrir.',
         }).show();
       }
+    }
+  });
+
+  // Always clear destroyed window references to avoid sending IPC to dead webContents
+  win.on('closed', () => {
+    if (mainWindow === win) {
+      mainWindow = null;
     }
   });
 
@@ -112,24 +152,24 @@ function createWindow(repos: AppRepositories): BrowserWindow {
   return win;
 }
 
-function createTray(orch: JobAgentOrchestrator): void {
+function createTray(orch: JobAgentOrchestrator): () => void {
   const trayIconPath = resolveAssetPath('tray.png');
-  const img = fs.existsSync(trayIconPath)
-    ? nativeImage.createFromPath(trayIconPath)
+  const fallbackIconPath = resolveAssetPath('icon.png');
+  const chosenPath = fs.existsSync(trayIconPath) ? trayIconPath : fallbackIconPath;
+  const img = fs.existsSync(chosenPath)
+    ? nativeImage.createFromPath(chosenPath)
     : nativeImage.createEmpty();
 
   tray = new Tray(img);
   tray.setToolTip('Busca Vagas — Agente Inteligente');
 
   const rebuildMenu = () => {
+    if (!tray || tray.isDestroyed() || isQuitting) return;
     const st = orch.getStatus();
     const menu = Menu.buildFromTemplate([
       {
         label: 'Abrir Busca Vagas',
-        click: () => {
-          mainWindow?.show();
-          mainWindow?.focus();
-        },
+        click: () => showOrRecreateMainWindow(),
       },
       { type: 'separator' },
       {
@@ -153,16 +193,24 @@ function createTray(orch: JobAgentOrchestrator): void {
         },
       },
     ]);
-    tray?.setContextMenu(menu);
+    tray.setContextMenu(menu);
   };
 
   rebuildMenu();
   orch.on('status', rebuildMenu);
-  tray.on('double-click', () => {
-    mainWindow?.show();
-    mainWindow?.focus();
-  });
+  tray.on('double-click', () => showOrRecreateMainWindow());
+
+  return () => {
+    orch.off('status', rebuildMenu);
+    if (tray && !tray.isDestroyed()) {
+      tray.destroy();
+    }
+    tray = null;
+  };
 }
+
+let disposeTray: (() => void) | null = null;
+let disposeEventListeners: (() => void) | null = null;
 
 async function bootstrap(): Promise<void> {
   app.setAppUserModelId('br.com.buscavagas.desktop');
@@ -174,6 +222,7 @@ async function bootstrap(): Promise<void> {
 
   const secretStore = new SecretStore(userDataDir, true);
   const repos = new AppRepositories(db, secretStore);
+  reposRef = repos;
   const groq = new GroqManager(repos);
   orchestrator = new JobAgentOrchestrator(repos, groq, userDataDir);
 
@@ -181,37 +230,68 @@ async function bootstrap(): Promise<void> {
     repos,
     groq,
     orchestrator,
-    getWindow: () => mainWindow,
+    getWindow: () => (mainWindow && !mainWindow.isDestroyed() ? mainWindow : null),
   });
 
   mainWindow = createWindow(repos);
-  createTray(orchestrator);
+  disposeTray = createTray(orchestrator);
 
-  // Forward live orchestrator events to renderer & native Windows notifications
-  orchestrator.on('status', (status) => {
-    mainWindow?.webContents.send(IPC_CHANNELS.EVENT_AGENT_STATUS, status);
-  });
-  orchestrator.on('log', (logRecord) => {
-    mainWindow?.webContents.send(IPC_CHANNELS.EVENT_ACTIVITY_LOG, logRecord);
-  });
-  orchestrator.on('data-updated', () => {
-    mainWindow?.webContents.send(IPC_CHANNELS.EVENT_DATA_UPDATED);
-  });
-  orchestrator.on('notify', (evt: NotificationEvent) => {
-    if (Notification.isSupported()) {
+  // Forward live orchestrator events safely to renderer & native Windows notifications
+  const onStatus = (status: unknown) => safeSendToWindow(IPC_CHANNELS.EVENT_AGENT_STATUS, status);
+  const onLog = (logRecord: unknown) => safeSendToWindow(IPC_CHANNELS.EVENT_ACTIVITY_LOG, logRecord);
+  const onDataUpdated = () => safeSendToWindow(IPC_CHANNELS.EVENT_DATA_UPDATED);
+  const onNotify = (evt: NotificationEvent) => {
+    if (!isQuitting && Notification.isSupported()) {
       new Notification({ title: evt.title, body: evt.body }).show();
     }
-  });
+  };
+
+  orchestrator.on('status', onStatus);
+  orchestrator.on('log', onLog);
+  orchestrator.on('data-updated', onDataUpdated);
+  orchestrator.on('notify', onNotify);
+
+  disposeEventListeners = () => {
+    orchestrator?.off('status', onStatus);
+    orchestrator?.off('log', onLog);
+    orchestrator?.off('data-updated', onDataUpdated);
+    orchestrator?.off('notify', onNotify);
+  };
 }
 
 app.whenReady().then(() => {
   void bootstrap();
 });
 
-app.on('before-quit', () => {
+app.on('before-quit', (event) => {
+  if (shutdownComplete) return;
+  event.preventDefault();
   isQuitting = true;
-  orchestrator?.stop();
-  db?.close();
+  if (shutdownInProgress) return;
+  shutdownInProgress = true;
+
+  void (async () => {
+    try {
+      disposeEventListeners?.();
+      disposeEventListeners = null;
+      disposeTray?.();
+      disposeTray = null;
+
+      if (orchestrator) {
+        await orchestrator.stopAndDrain(8000);
+      }
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.removeAllListeners('close');
+        mainWindow.close();
+      }
+      mainWindow = null;
+      db?.close();
+      db = null;
+    } finally {
+      shutdownComplete = true;
+      app.quit();
+    }
+  })();
 });
 
 app.on('window-all-closed', () => {

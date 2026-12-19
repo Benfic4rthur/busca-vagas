@@ -17,7 +17,6 @@ export const IPC_CHANNELS = {
   PROFILE_GET: 'profile:get',
   PROFILE_SAVE: 'profile:save',
   PROFILE_IMPORT_RESUME_DIALOG: 'profile:import-resume-dialog',
-  PROFILE_IMPORT_RESUME_PATH: 'profile:import-resume-path',
   PROFILE_PARSE_WITH_AI: 'profile:parse-with-ai',
   QA_LIST: 'qa:list',
   QA_SAVE: 'qa:save',
@@ -31,8 +30,10 @@ export const IPC_CHANNELS = {
   GROQ_DELETE_KEY: 'groq:delete-key',
   GROQ_LIST_MODELS: 'groq:list-models',
   GROQ_REFRESH_MODELS: 'groq:refresh-models',
+  GROQ_VALIDATE_MODELS: 'groq:validate-models',
   GROQ_GET_QUOTAS: 'groq:get-quotas',
   GROQ_GET_USAGE: 'groq:get-usage',
+  AGENT_RESUME_QUOTA_TASKS: 'agent:resume-quota-tasks',
 
   // Jobs
   JOBS_LIST: 'jobs:list',
@@ -136,6 +137,101 @@ export const SavePlatformSchema = z.object({
   targets: z.array(z.string().max(300)).max(100),
   maxResultsPerRun: z.number().int().min(1).max(200),
   authToken: z.string().max(500).optional(),
+});
+
+const OptionalHttpUrlSchema = z
+  .string()
+  .max(500)
+  .refine(
+    (val) => {
+      const trimmed = val.trim();
+      if (!trimmed) return true;
+      try {
+        const parsed = new URL(trimmed);
+        return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+      } catch {
+        return false;
+      }
+    },
+    { message: 'URL deve iniciar com http:// ou https://' }
+  );
+
+const ExperienceItemSchema = z
+  .object({
+    id: z.string().min(1).max(120),
+    company: z.string().max(160),
+    role: z.string().max(160),
+    startDate: z.string().max(40),
+    endDate: z.string().max(40),
+    current: z.boolean(),
+    description: z.string().max(4000),
+    skills: z.array(z.string().max(80)).max(40),
+  })
+  .strict();
+
+const EducationItemSchema = z
+  .object({
+    id: z.string().min(1).max(120),
+    institution: z.string().max(200),
+    degree: z.string().max(120),
+    field: z.string().max(160),
+    startDate: z.string().max(40),
+    endDate: z.string().max(40),
+  })
+  .strict();
+
+const LanguageItemSchema = z
+  .object({
+    language: z.string().min(1).max(80),
+    level: z.enum(['basic', 'intermediate', 'advanced', 'fluent', 'native']),
+  })
+  .strict();
+
+/**
+ * Strict allowlist schema for renderer PROFILE_SAVE IPC.
+ * Deliberately excludes server-managed fields (id, updatedAt, resumeFilePath,
+ * resumeFileName, resumeRawText) so the renderer can never inject arbitrary file paths.
+ */
+export const SaveProfileSchema = z
+  .object({
+    fullName: z.string().max(160).optional(),
+    email: z.string().max(200).optional(),
+    phone: z.string().max(60).optional(),
+    location: z.string().max(160).optional(),
+    linkedinUrl: OptionalHttpUrlSchema.optional(),
+    portfolioUrl: OptionalHttpUrlSchema.optional(),
+    githubUrl: OptionalHttpUrlSchema.optional(),
+    headline: z.string().max(200).optional(),
+    summary: z.string().max(5000).optional(),
+    seniority: z
+      .enum(['intern', 'junior', 'mid', 'senior', 'staff', 'lead', 'manager', 'director', 'unknown'])
+      .optional(),
+    yearsOfExperience: z.number().min(0).max(60).optional(),
+    skills: z.array(z.string().max(100)).max(100).optional(),
+    experiences: z.array(ExperienceItemSchema).max(50).optional(),
+    education: z.array(EducationItemSchema).max(30).optional(),
+    languages: z.array(LanguageItemSchema).max(30).optional(),
+    certifications: z.array(z.string().max(200)).max(50).optional(),
+    desiredRoles: z.array(z.string().max(120)).max(50).optional(),
+    desiredSalaryMin: z.number().min(0).max(10_000_000).nullable().optional(),
+    desiredSalaryCurrency: z.enum(['BRL', 'USD', 'EUR', 'GBP']).optional(),
+    desiredLocations: z.array(z.string().max(120)).max(50).optional(),
+    workModes: z.array(z.enum(['remote', 'hybrid', 'onsite', 'any'])).max(4).optional(),
+    contractTypes: z
+      .array(z.enum(['clt', 'pj', 'freelance', 'internship', 'temporary', 'any']))
+      .max(6)
+      .optional(),
+    availability: z.string().max(160).optional(),
+    targetCompanies: z.array(z.string().max(160)).max(100).optional(),
+    excludedCompanies: z.array(z.string().max(160)).max(100).optional(),
+    excludedKeywords: z.array(z.string().max(120)).max(100).optional(),
+    mandatoryKeywords: z.array(z.string().max(120)).max(100).optional(),
+  })
+  .strict();
+
+export const ValidateModelsSchema = z.object({
+  models: z.array(z.string().min(2).max(120)).max(20).optional(),
+  refreshRemote: z.boolean().optional(),
 });
 
 export const SaveSettingsSchema = z.object({

@@ -1,9 +1,10 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { CheckCircle2, Plus, RefreshCw, Shield, Trash2 } from 'lucide-react';
+import { ArrowDown, ArrowUp, CheckCircle2, Plus, RefreshCw, Save, Shield, Trash2 } from 'lucide-react';
 import type {
   AppSettings,
   GroqApiKeyRecord,
   GroqModelInfo,
+  GroqModelValidationItem,
   GroqQuotaState,
   GroqUsageSummary,
 } from '../../shared/types';
@@ -15,6 +16,8 @@ export const ApiManagerPage: React.FC<{ refreshTick: number }> = ({ refreshTick 
   const [quotas, setQuotas] = useState<GroqQuotaState[]>([]);
   const [usage, setUsage] = useState<GroqUsageSummary | null>(null);
   const [settings, setSettings] = useState<AppSettings | null>(null);
+  const [modelValidation, setModelValidation] = useState<GroqModelValidationItem[]>([]);
+  const [newFallbackModel, setNewFallbackModel] = useState('');
 
   const [label, setLabel] = useState('');
   const [orgGroup, setOrgGroup] = useState('org-principal');
@@ -67,14 +70,96 @@ export const ApiManagerPage: React.FC<{ refreshTick: number }> = ({ refreshTick 
     }
   };
 
-  const handleModelChange = async (
-    field: 'modelSimple' | 'modelStandard' | 'modelComplex',
-    val: string
-  ) => {
-    const updated = await getApi().saveSettings({ [field]: val });
-    setSettings(updated);
-    setFeedback('Seleção de modelos atualizada.');
+  const handleSaveAndValidateModels = async (nextSettings: AppSettings) => {
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const saved = await getApi().saveSettings({
+        modelSimple: nextSettings.modelSimple,
+        modelStandard: nextSettings.modelStandard,
+        modelComplex: nextSettings.modelComplex,
+        fallbackModels: nextSettings.fallbackModels,
+      });
+      setSettings(saved);
+
+      const allSelected = Array.from(
+        new Set([
+          saved.modelSimple,
+          saved.modelStandard,
+          saved.modelComplex,
+          ...saved.fallbackModels,
+        ])
+      );
+      const report = await getApi().validateGroqModels({
+        models: allSelected,
+        refreshRemote: true,
+      });
+      setModelValidation(report);
+      await load();
+
+      const unavailable = report.filter((r) => !r.available);
+      if (unavailable.length > 0) {
+        setFeedback(
+          `Configuração salva, mas ${unavailable.length} modelo(s) não estão disponíveis nas chaves Groq ativas: ${unavailable.map((u) => u.modelId).join(', ')}.`
+        );
+      } else {
+        setFeedback('Todos os modelos principais e alternativos foram validados na API Groq.');
+      }
+    } catch (err) {
+      setFeedback(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
   };
+
+  const handleAddFallback = () => {
+    if (!settings) return;
+    const candidate = newFallbackModel.trim();
+    if (!candidate) return;
+    if (settings.fallbackModels.includes(candidate)) {
+      setNewFallbackModel('');
+      return;
+    }
+    setSettings({
+      ...settings,
+      fallbackModels: [...settings.fallbackModels, candidate],
+    });
+    setNewFallbackModel('');
+  };
+
+  const moveFallback = (index: number, delta: -1 | 1) => {
+    if (!settings) return;
+    const target = index + delta;
+    if (target < 0 || target >= settings.fallbackModels.length) return;
+    const copy = [...settings.fallbackModels];
+    const [item] = copy.splice(index, 1);
+    copy.splice(target, 0, item);
+    setSettings({ ...settings, fallbackModels: copy });
+  };
+
+  const removeFallback = (modelId: string) => {
+    if (!settings) return;
+    setSettings({
+      ...settings,
+      fallbackModels: settings.fallbackModels.filter((m) => m !== modelId),
+    });
+  };
+
+  const validationByModel = new Map(modelValidation.map((v) => [v.modelId, v]));
+
+  const selectableModelIds = Array.from(
+    new Set([
+      ...models.map((m) => m.id),
+      ...(settings
+        ? [
+            settings.modelSimple,
+            settings.modelStandard,
+            settings.modelComplex,
+            ...settings.fallbackModels,
+          ]
+        : []),
+    ])
+  ).filter(Boolean);
 
   return (
     <div className="stack">
@@ -82,7 +167,7 @@ export const ApiManagerPage: React.FC<{ refreshTick: number }> = ({ refreshTick 
         <div>
           <h1 className="page-title">Gerenciador de APIs Groq e Cotas</h1>
           <p className="page-subtitle">
-            Múltiplas chaves protegidas pelo Windows DPAPI, alternância respeitando limites por organização (TPM/TPD/RPM/RPD) e modelos por complexidade.
+            Múltiplas chaves protegidas pelo Windows DPAPI, alternância respeitando limites por organização (TPM/TPD/RPM/RPD) e modelos alternativos validados.
           </p>
         </div>
         <button
@@ -92,12 +177,14 @@ export const ApiManagerPage: React.FC<{ refreshTick: number }> = ({ refreshTick 
             void (async () => {
               setBusy(true);
               await getApi().refreshGroqModels();
+              const report = await getApi().validateGroqModels({ refreshRemote: false });
+              setModelValidation(report);
               await load();
               setBusy(false);
             })()
           }
         >
-          <RefreshCw size={15} /> Atualizar modelos
+          <RefreshCw size={15} /> Atualizar e Validar Modelos
         </button>
       </div>
 
@@ -175,7 +262,11 @@ export const ApiManagerPage: React.FC<{ refreshTick: number }> = ({ refreshTick 
                 <tr key={k.id}>
                   <td>
                     <strong>{k.label}</strong>
-                    {k.lastError && <div className="kpi-meta" style={{ color: 'var(--danger)' }}>{k.lastError}</div>}
+                    {k.lastError && (
+                      <div className="kpi-meta" style={{ color: 'var(--danger)' }}>
+                        {k.lastError}
+                      </div>
+                    )}
                   </td>
                   <td>{k.orgGroup}</td>
                   <td className="mono">{k.maskedKey}</td>
@@ -215,18 +306,30 @@ export const ApiManagerPage: React.FC<{ refreshTick: number }> = ({ refreshTick 
 
       {settings && (
         <div className="card stack">
-          <h2 className="card-title">Roteamento de Modelos por Complexidade</h2>
+          <div className="space-between">
+            <h2 className="card-title" style={{ margin: 0 }}>
+              Roteamento de Modelos e Alternativos (Fallback)
+            </h2>
+            <button
+              className="btn btn-primary btn-sm"
+              disabled={busy}
+              onClick={() => void handleSaveAndValidateModels(settings)}
+            >
+              <Save size={14} /> Salvar e Validar na API Groq
+            </button>
+          </div>
+
           <div className="grid-3">
             <div>
               <label className="field-label">Tarefas simples (expansão, perguntas curtas)</label>
               <select
                 className="select"
                 value={settings.modelSimple}
-                onChange={(e) => void handleModelChange('modelSimple', e.target.value)}
+                onChange={(e) => setSettings({ ...settings, modelSimple: e.target.value })}
               >
-                {models.map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.id} ({m.tier})
+                {selectableModelIds.map((id) => (
+                  <option key={id} value={id}>
+                    {id}
                   </option>
                 ))}
               </select>
@@ -236,11 +339,11 @@ export const ApiManagerPage: React.FC<{ refreshTick: number }> = ({ refreshTick 
               <select
                 className="select"
                 value={settings.modelStandard}
-                onChange={(e) => void handleModelChange('modelStandard', e.target.value)}
+                onChange={(e) => setSettings({ ...settings, modelStandard: e.target.value })}
               >
-                {models.map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.id} ({m.tier})
+                {selectableModelIds.map((id) => (
+                  <option key={id} value={id}>
+                    {id}
                   </option>
                 ))}
               </select>
@@ -250,16 +353,120 @@ export const ApiManagerPage: React.FC<{ refreshTick: number }> = ({ refreshTick 
               <select
                 className="select"
                 value={settings.modelComplex}
-                onChange={(e) => void handleModelChange('modelComplex', e.target.value)}
+                onChange={(e) => setSettings({ ...settings, modelComplex: e.target.value })}
               >
-                {models.map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.id} ({m.tier})
+                {selectableModelIds.map((id) => (
+                  <option key={id} value={id}>
+                    {id}
                   </option>
                 ))}
               </select>
             </div>
           </div>
+
+          <div className="stack" style={{ gap: 8 }}>
+            <label className="field-label">
+              Ordem de modelos alternativos (fallback automático em caso de limite ou indisponibilidade)
+            </label>
+            <div className="row" style={{ flexWrap: 'nowrap', gap: 8 }}>
+              <input
+                className="input"
+                list="groq-discovered-models"
+                placeholder="Selecione ou digite o ID de um modelo alternativo (ex: llama-3.1-8b-instant)"
+                value={newFallbackModel}
+                onChange={(e) => setNewFallbackModel(e.target.value)}
+              />
+              <datalist id="groq-discovered-models">
+                {models.map((m) => (
+                  <option key={m.id} value={m.id} />
+                ))}
+              </datalist>
+              <button className="btn btn-sm" type="button" onClick={handleAddFallback}>
+                <Plus size={14} /> Adicionar Fallback
+              </button>
+            </div>
+
+            {settings.fallbackModels.length === 0 ? (
+              <div className="kpi-meta">Nenhum modelo alternativo configurado.</div>
+            ) : (
+              <table className="table">
+                <thead>
+                  <tr>
+                    <th>Prioridade</th>
+                    <th>Modelo alternativo</th>
+                    <th>Disponibilidade na API Groq</th>
+                    <th>Ações</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {settings.fallbackModels.map((modelId, idx) => {
+                    const status = validationByModel.get(modelId);
+                    return (
+                      <tr key={modelId}>
+                        <td>#{idx + 1}</td>
+                        <td className="mono">{modelId}</td>
+                        <td>
+                          {status ? (
+                            <span
+                              className={`tag ${status.available ? 'tag-success' : 'tag-danger'}`}
+                            >
+                              {status.available
+                                ? `Disponível (${status.supportedKeyLabels.join(', ')})`
+                                : status.reason || 'Indisponível'}
+                            </span>
+                          ) : (
+                            <span className="kpi-meta">Clique em Salvar e Validar</span>
+                          )}
+                        </td>
+                        <td className="row">
+                          <button
+                            className="btn btn-sm"
+                            type="button"
+                            disabled={idx === 0}
+                            onClick={() => moveFallback(idx, -1)}
+                          >
+                            <ArrowUp size={13} />
+                          </button>
+                          <button
+                            className="btn btn-sm"
+                            type="button"
+                            disabled={idx === settings.fallbackModels.length - 1}
+                            onClick={() => moveFallback(idx, 1)}
+                          >
+                            <ArrowDown size={13} />
+                          </button>
+                          <button
+                            className="btn btn-sm"
+                            type="button"
+                            onClick={() => removeFallback(modelId)}
+                          >
+                            <Trash2 size={13} />
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            )}
+          </div>
+
+          {modelValidation.length > 0 && (
+            <div>
+              <div className="field-label">Resultado da validação na API Groq</div>
+              <div className="row">
+                {modelValidation.map((v) => (
+                  <span
+                    key={v.modelId}
+                    className={`tag ${v.available ? 'tag-success' : 'tag-danger'}`}
+                    title={v.reason ?? `Chaves: ${v.supportedKeyLabels.join(', ')}`}
+                  >
+                    {v.modelId}: {v.available ? 'OK' : 'Indisponível'}
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
       )}
 

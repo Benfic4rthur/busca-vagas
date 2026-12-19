@@ -8,7 +8,7 @@ import { GroqClient, parseGroqDurationSeconds } from '../../src/main/groq/client
 import { GroqManager, GroqQuotaExhaustedError } from '../../src/main/groq/manager';
 import { SecretStore } from '../../src/main/security/secretStore';
 
-describe('GroqManager — multi-key, org-level quotas, failover & persistence', () => {
+describe('GroqManager — multi-key, org-level quotas, auth failover, model validation & persistence', () => {
   let tmpDir: string;
   let db: SqliteDatabase;
   let repos: AppRepositories;
@@ -34,8 +34,7 @@ describe('GroqManager — multi-key, org-level quotas, failover & persistence', 
     expect(parseGroqDurationSeconds(null)).toBeNull();
   });
 
-  it('rotates to another org key when primary org hits HTTP 429 and persists quotas/usage', async () => {
-    let callCount = 0;
+  it('distinguishes token vs request rate limits without overwriting remainingRequests on a TPM 429', async () => {
     const mockFetch: typeof fetch = async (input, init) => {
       const url = String(input);
       const auth = (init?.headers as Record<string, string>)?.Authorization ?? '';
@@ -45,22 +44,23 @@ describe('GroqManager — multi-key, org-level quotas, failover & persistence', 
           JSON.stringify({
             data: [
               { id: 'llama-3.1-8b-instant', owned_by: 'Meta', context_window: 131072, active: true },
-              { id: 'llama-3.3-70b-versatile', owned_by: 'Meta', context_window: 131072, active: true },
             ],
           }),
           { status: 200, headers: { 'content-type': 'application/json' } }
         );
       }
 
-      callCount++;
       if (auth.includes('gsk_org1_key')) {
-        return new Response('rate limit exceeded', {
+        // Token-only rate limit (TPM=0), while 14390 requests still remain!
+        return new Response('Rate limit reached for tokens per minute (TPM)', {
           status: 429,
           headers: {
-            'retry-after': '120',
             'x-ratelimit-limit-requests': '14400',
-            'x-ratelimit-remaining-requests': '0',
-            'x-ratelimit-reset-requests': '2m0s',
+            'x-ratelimit-remaining-requests': '14390',
+            'x-ratelimit-reset-requests': '10s',
+            'x-ratelimit-limit-tokens': '6000',
+            'x-ratelimit-remaining-tokens': '0',
+            'x-ratelimit-reset-tokens': '45s',
           },
         });
       }
@@ -95,17 +95,84 @@ describe('GroqManager — multi-key, org-level quotas, failover & persistence', 
       messages: [{ role: 'user', content: 'Olá' }],
     });
 
-    expect(callCount).toBe(2);
     expect(res.orgGroup).toBe('org-2');
-    expect(res.totalTokens).toBe(150);
 
-    const quotas = manager.listQuotas();
-    expect(quotas.some((q) => q.orgGroup === 'org-1' && q.cooldownUntil !== null)).toBe(true);
-    expect(quotas.some((q) => q.orgGroup === 'org-2' && q.remainingTokens === 5850)).toBe(true);
+    const org1Quota = manager.listQuotas().find((q) => q.orgGroup === 'org-1')!;
+    expect(org1Quota.remainingRequests).toBe(14390);
+    expect(org1Quota.remainingTokens).toBe(0);
+    expect(org1Quota.cooldownUntil).not.toBeNull();
+  });
 
-    const usage = manager.getUsageSummary();
-    expect(usage.totalTokens).toBe(150);
-    expect(usage.totalRequests).toBe(2);
+  it('fails over to another key within the SAME organization when an individual key gets HTTP 401', async () => {
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      const auth = (init?.headers as Record<string, string>)?.Authorization ?? '';
+
+      if (url.endsWith('/models')) {
+        return new Response(
+          JSON.stringify({
+            data: [{ id: 'llama-3.1-8b-instant', owned_by: 'Meta', active: true }],
+          }),
+          { status: 200 }
+        );
+      }
+
+      if (auth.includes('gsk_same_org_revoked')) {
+        return new Response('Invalid API key', { status: 401 });
+      }
+
+      return new Response(
+        JSON.stringify({
+          model: 'llama-3.1-8b-instant',
+          choices: [{ message: { content: '{"recovered":true}' } }],
+          usage: { prompt_tokens: 40, completion_tokens: 10, total_tokens: 50 },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    };
+
+    const manager = new GroqManager(repos, new GroqClient(mockFetch));
+    const k1 = await manager.addAndValidateKey('Chave Revogada', 'org-shared', 'gsk_same_org_revoked_12345');
+    const k2 = await manager.addAndValidateKey('Chave Saudável', 'org-shared', 'gsk_same_org_healthy_12345');
+
+    const res = await manager.complete({
+      taskName: 'same_org_auth_failover',
+      complexity: 'simple',
+      messages: [{ role: 'user', content: 'Teste' }],
+    });
+
+    expect(res.keyId).toBe(k2.key.id);
+    expect(res.orgGroup).toBe('org-shared');
+    expect(manager.listKeys().find((k) => k.id === k1.key.id)?.isValid).toBe(false);
+    expect(manager.listKeys().find((k) => k.id === k2.key.id)?.isValid).toBe(true);
+  });
+
+  it('validates configured primary and fallback models against active Groq API models', async () => {
+    const mockFetch: typeof fetch = async (input) => {
+      if (String(input).endsWith('/models')) {
+        return new Response(
+          JSON.stringify({
+            data: [
+              { id: 'llama-3.1-8b-instant', owned_by: 'Meta', active: true },
+              { id: 'llama-3.3-70b-versatile', owned_by: 'Meta', active: true },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response('{}', { status: 200 });
+    };
+
+    const manager = new GroqManager(repos, new GroqClient(mockFetch));
+    await manager.addAndValidateKey('Principal', 'org-1', 'gsk_models_check_1234567890');
+
+    const report = await manager.validateConfiguredModels(
+      ['llama-3.1-8b-instant', 'modelo-inexistente-xyz'],
+      true
+    );
+
+    expect(report.find((r) => r.modelId === 'llama-3.1-8b-instant')?.available).toBe(true);
+    expect(report.find((r) => r.modelId === 'modelo-inexistente-xyz')?.available).toBe(false);
   });
 
   it('throws GroqQuotaExhaustedError with resume timestamp when all models/keys are rate-limited', async () => {

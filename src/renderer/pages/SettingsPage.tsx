@@ -7,16 +7,36 @@ interface Props {
   onSettingsChanged: (next: AppSettings) => void;
 }
 
+function parseTargetsList(text: string): string[] {
+  return Array.from(
+    new Set(
+      text
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean)
+    )
+  );
+}
+
 export const SettingsPage: React.FC<Props> = ({ onSettingsChanged }) => {
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [platforms, setPlatforms] = useState<PlatformConfig[]>([]);
+  const [targetsDraft, setTargetsDraft] = useState<Record<string, string>>({});
   const [tokensDraft, setTokensDraft] = useState<Record<string, string>>({});
-  const [feedback, setFeedback] = useState<string | null>(null);
+  const [feedback, setFeedback] = useState<{ type: 'info' | 'warning' | 'success'; text: string } | null>(
+    null
+  );
+  const [busy, setBusy] = useState(false);
 
   const load = useCallback(async () => {
     const [s, p] = await Promise.all([getApi().getSettings(), getApi().listPlatforms()]);
     setSettings(s);
     setPlatforms(p);
+    const drafts: Record<string, string> = {};
+    for (const item of p) {
+      drafts[item.id] = item.targets.join(', ');
+    }
+    setTargetsDraft(drafts);
   }, []);
 
   useEffect(() => {
@@ -26,44 +46,79 @@ export const SettingsPage: React.FC<Props> = ({ onSettingsChanged }) => {
   if (!settings) return <div className="empty-state">Carregando configurações...</div>;
 
   const handleSaveSettings = async () => {
-    const saved = await getApi().saveSettings(settings);
-    setSettings(saved);
-    onSettingsChanged(saved);
-    setFeedback('Configurações gerais e de autonomia salvas.');
+    setBusy(true);
+    try {
+      const saved = await getApi().saveSettings(settings);
+      setSettings(saved);
+      onSettingsChanged(saved);
+      setFeedback({ type: 'success', text: 'Configurações gerais e de autonomia salvas.' });
+    } catch (err) {
+      setFeedback({ type: 'warning', text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusy(false);
+    }
   };
 
   const handleSavePlatform = async (p: PlatformConfig) => {
-    await getApi().savePlatform({
-      id: p.id,
-      enabled: p.enabled,
-      allowAutonomous: p.allowAutonomous,
-      targets: p.targets,
-      maxResultsPerRun: p.maxResultsPerRun,
-      authToken: tokensDraft[p.id] || undefined,
-    });
-    setTokensDraft({ ...tokensDraft, [p.id]: '' });
-    await load();
-    setFeedback(`Configuração da plataforma ${p.name} salva.`);
+    setBusy(true);
+    try {
+      const parsedTargets = parseTargetsList(targetsDraft[p.id] ?? p.targets.join(', '));
+      await getApi().savePlatform({
+        id: p.id,
+        enabled: p.enabled,
+        allowAutonomous: p.allowAutonomous,
+        targets: parsedTargets,
+        maxResultsPerRun: p.maxResultsPerRun,
+        authToken: tokensDraft[p.id] || undefined,
+      });
+      setTokensDraft({ ...tokensDraft, [p.id]: '' });
+      await load();
+      setFeedback({ type: 'success', text: `Configuração da plataforma ${p.name} salva.` });
+    } catch (err) {
+      setFeedback({ type: 'warning', text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusy(false);
+    }
   };
 
   const handleExport = async () => {
     const res = await getApi().exportUserData();
     if (!res.cancelled && res.filePath) {
-      setFeedback(`Dados exportados com sucesso para: ${res.filePath}`);
+      setFeedback({ type: 'success', text: `Dados exportados com sucesso para: ${res.filePath}` });
     }
   };
 
   const handlePurge = async () => {
     if (
       !window.confirm(
-        'Tem certeza que deseja excluir permanentemente perfil, chaves, vagas, candidaturas e histórico local?'
+        'Tem certeza que deseja interromper o agente e excluir permanentemente perfil, chaves Groq, tokens de plataformas, currículos, evidências, sessões autenticadas do navegador e todo o histórico local?'
       )
     ) {
       return;
     }
-    await getApi().purgeAllUserData();
-    await load();
-    setFeedback('Todos os dados locais foram excluídos.');
+    setBusy(true);
+    try {
+      const res = await getApi().purgeAllUserData();
+      await load();
+      if (res.partial || !res.ok) {
+        setFeedback({
+          type: 'warning',
+          text: res.message,
+        });
+      } else {
+        setFeedback({
+          type: 'success',
+          text: res.message,
+        });
+      }
+    } catch (err) {
+      setFeedback({
+        type: 'warning',
+        text: `Falha ao excluir dados locais: ${err instanceof Error ? err.message : String(err)}`,
+      });
+    } finally {
+      setBusy(false);
+    }
   };
 
   return (
@@ -75,12 +130,24 @@ export const SettingsPage: React.FC<Props> = ({ onSettingsChanged }) => {
             Defina o modo de operação, limites diários, integração com Windows e adaptadores ativos.
           </p>
         </div>
-        <button className="btn btn-primary" onClick={() => void handleSaveSettings()}>
+        <button className="btn btn-primary" disabled={busy} onClick={() => void handleSaveSettings()}>
           <Save size={15} /> Salvar Configurações
         </button>
       </div>
 
-      {feedback && <div className="alert">{feedback}</div>}
+      {feedback && (
+        <div
+          className={`alert ${
+            feedback.type === 'warning'
+              ? 'alert-warning'
+              : feedback.type === 'success'
+                ? 'alert-success'
+                : ''
+          }`}
+        >
+          {feedback.text}
+        </div>
+      )}
 
       <div className="card stack">
         <h2 className="card-title">Modo de Operação e Limites</h2>
@@ -221,6 +288,16 @@ export const SettingsPage: React.FC<Props> = ({ onSettingsChanged }) => {
             />
             Executar navegador Playwright em segundo plano (headless)
           </label>
+          <label className="row" style={{ gap: 6, cursor: 'pointer' }}>
+            <input
+              type="checkbox"
+              checked={settings.autoResumeAfterQuota}
+              onChange={(e) =>
+                setSettings({ ...settings, autoResumeAfterQuota: e.target.checked })
+              }
+            />
+            Retomar tarefas automaticamente após renovação de cota Groq
+          </label>
         </div>
       </div>
 
@@ -257,7 +334,7 @@ export const SettingsPage: React.FC<Props> = ({ onSettingsChanged }) => {
                       : 'Restrito / Pendente'}
                 </span>
               </div>
-              <button className="btn btn-sm" onClick={() => void handleSavePlatform(p)}>
+              <button className="btn btn-sm" disabled={busy} onClick={() => void handleSavePlatform(p)}>
                 Salvar
               </button>
             </div>
@@ -304,17 +381,16 @@ export const SettingsPage: React.FC<Props> = ({ onSettingsChanged }) => {
                   </label>
                   <input
                     className="input"
-                    value={p.targets.join(', ')}
-                    onChange={(e) => {
+                    value={targetsDraft[p.id] ?? p.targets.join(', ')}
+                    onChange={(e) =>
+                      setTargetsDraft((prev) => ({ ...prev, [p.id]: e.target.value }))
+                    }
+                    onBlur={() => {
+                      const parsed = parseTargetsList(targetsDraft[p.id] ?? '');
                       const next = [...platforms];
-                      next[idx] = {
-                        ...p,
-                        targets: e.target.value
-                          .split(',')
-                          .map((s) => s.trim())
-                          .filter(Boolean),
-                      };
+                      next[idx] = { ...p, targets: parsed };
                       setPlatforms(next);
+                      setTargetsDraft((prev) => ({ ...prev, [p.id]: parsed.join(', ') }));
                     }}
                   />
                 </div>
@@ -342,14 +418,15 @@ export const SettingsPage: React.FC<Props> = ({ onSettingsChanged }) => {
       <div className="card stack">
         <h2 className="card-title">Privacidade e Controle dos Seus Dados</h2>
         <p className="kpi-meta" style={{ margin: 0 }}>
-          Todos os dados ficam armazenados apenas nesta máquina. Você pode exportar seu histórico em
-          JSON ou apagar completamente a base local a qualquer momento.
+          Todos os dados ficam armazenados apenas nesta máquina. A exclusão total interrompe tarefas
+          ativas e remove banco local, tokens de plataformas, chaves Groq, currículos, evidências e
+          sessões autenticadas do navegador.
         </p>
         <div className="row">
-          <button className="btn" onClick={() => void handleExport()}>
+          <button className="btn" disabled={busy} onClick={() => void handleExport()}>
             <Download size={15} /> Exportar dados locais (JSON)
           </button>
-          <button className="btn btn-danger" onClick={() => void handlePurge()}>
+          <button className="btn btn-danger" disabled={busy} onClick={() => void handlePurge()}>
             <Trash2 size={15} /> Excluir todos os dados locais
           </button>
         </div>

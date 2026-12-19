@@ -815,6 +815,18 @@ export class AppRepositories {
     fieldSelector?: string | null;
     pageUrl?: string | null;
   }): InterventionRecord {
+    // Deduplicate identical pending intervention for the same job + reason + question/selector
+    const existingPending = this.listInterventions('pending').find(
+      (i) =>
+        i.jobId === input.jobId &&
+        i.reason === input.reason &&
+        ((input.fieldSelector && i.fieldSelector === input.fieldSelector) ||
+          normalizeQuestion(i.question) === normalizeQuestion(input.question))
+    );
+    if (existingPending) {
+      return existingPending;
+    }
+
     const id = crypto.randomUUID();
     const now = new Date().toISOString();
     this.db.run(
@@ -834,6 +846,36 @@ export class AppRepositories {
       ]
     );
     return this.listInterventions().find((i) => i.id === id)!;
+  }
+
+  findResolvedIntervention(
+    jobId: string,
+    reason: InterventionReason,
+    options?: { fieldSelector?: string | null; question?: string | null }
+  ): InterventionRecord | null {
+    const resolved = this.listInterventions('resolved').filter(
+      (i) => i.jobId === jobId && i.reason === reason
+    );
+    if (resolved.length === 0) return null;
+    if (options?.fieldSelector) {
+      const bySel = resolved.find((i) => i.fieldSelector === options.fieldSelector);
+      if (bySel) return bySel;
+    }
+    if (options?.question) {
+      const norm = normalizeQuestion(options.question);
+      const byQ = resolved.find((i) => normalizeQuestion(i.question) === norm);
+      if (byQ) return byQ;
+      const byIncludes = resolved.find(
+        (i) =>
+          normalizeQuestion(i.question).includes(norm) ||
+          norm.includes(normalizeQuestion(i.question))
+      );
+      if (byIncludes) return byIncludes;
+    }
+    if (!options?.fieldSelector && !options?.question) {
+      return resolved[0];
+    }
+    return null;
   }
 
   listInterventions(status?: 'pending' | 'resolved' | 'dismissed'): InterventionRecord[] {
@@ -1049,33 +1091,55 @@ export class AppRepositories {
     }));
   }
 
-  claimNextDueTask(): TaskRecord | null {
+  claimNextDueTask(allowAutoResumeQuota = true): TaskRecord | null {
     const now = new Date().toISOString();
+    const statusClause = allowAutoResumeQuota
+      ? `status IN ('pending', 'paused_quota')`
+      : `status = 'pending'`;
     const row = this.db.get<Record<string, unknown>>(
       `SELECT * FROM tasks
-       WHERE status IN ('pending', 'paused_quota') AND next_run_at <= ?
+       WHERE ${statusClause} AND next_run_at <= ?
        ORDER BY created_at ASC LIMIT 1`,
       [now]
     );
     if (!row) return null;
     const id = String(row.id);
-    this.db.run(
-      `UPDATE tasks SET status = 'running', attempts = attempts + 1, updated_at = ? WHERE id = ?`,
-      [now, id]
-    );
+    // Do NOT increment error attempts here; error attempts are incremented only on real execution errors,
+    // keeping quota pauses completely separate from error retries.
+    this.db.run(`UPDATE tasks SET status = 'running', updated_at = ? WHERE id = ?`, [now, id]);
     return this.listTasks(500).find((t) => t.id === id) ?? null;
+  }
+
+  resumeQuotaPausedTasks(): number {
+    const paused = this.db.all<{ id: string }>(
+      `SELECT id FROM tasks WHERE status = 'paused_quota'`
+    );
+    if (paused.length === 0) return 0;
+    const now = new Date().toISOString();
+    this.db.run(
+      `UPDATE tasks SET status = 'pending', next_run_at = ?, updated_at = ? WHERE status = 'paused_quota'`,
+      [now, now]
+    );
+    return paused.length;
   }
 
   updateTaskStatus(
     id: string,
     status: TaskStatus,
-    options?: { nextRunAt?: string; lastError?: string | null }
+    options?: { nextRunAt?: string; lastError?: string | null; attempts?: number }
   ): void {
     const now = new Date().toISOString();
     this.db.run(
-      `UPDATE tasks SET status = ?, next_run_at = COALESCE(?, next_run_at), last_error = ?, updated_at = ? WHERE id = ?`,
+      `UPDATE tasks SET
+        status = ?,
+        attempts = COALESCE(?, attempts),
+        next_run_at = COALESCE(?, next_run_at),
+        last_error = ?,
+        updated_at = ?
+       WHERE id = ?`,
       [
         status,
+        options?.attempts ?? null,
         options?.nextRunAt ?? null,
         options?.lastError !== undefined
           ? options.lastError
@@ -1245,6 +1309,8 @@ export class AppRepositories {
         'navigation_patterns',
         'tasks',
         'activity_logs',
+        'platform_configs',
+        'app_settings',
       ]) {
         this.db.run(`DELETE FROM ${table}`);
       }

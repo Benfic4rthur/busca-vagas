@@ -12,7 +12,7 @@ flowchart TD
     ORCH --> GROQ[Gerenciador Groq Multi-Chave e Cotas]
     ORCH --> SEARCH[Adaptadores de Plataformas]
     ORCH --> MATCH[Filtro Determinístico + Análise Semântica]
-    ORCH --> APPLY[Agente Playwright DOM/Acessibilidade]
+    ORCH --> APPLY[Agente Playwright DOM/Acessibilidade + Mutex]
     MAIN --> DPAPI[SecretStore · Windows DPAPI]
     MAIN --> DB[SQLite Local + Migrações]
     MAIN --> WIN[Bandeja do Sistema + Notificações Nativas]
@@ -22,28 +22,33 @@ flowchart TD
 
 | Decisão | Escolha | Justificativa |
 |---|---|---|
-| Runtime desktop | Electron 34 (x64 Windows) | Integração nativa com Windows DPAPI (`safeStorage`), bandeja do sistema, notificações nativas e isolamento de contexto. |
+| Runtime desktop | Electron 34 (x64 Windows) | Integração nativa com Windows DPAPI (`safeStorage`), bandeja do sistema (`resources/assets/tray.png`), notificações nativas e isolamento de contexto. |
 | Persistência local | SQLite via `sql.js` (WASM) com gravação atômica | 100% SQLite real com chaves estrangeiras, índices, transações e migrações versionadas, eliminando riscos de incompatibilidade ABI nativa (`node-gyp`) ao empacotar `.exe` para Windows 10 e 11. |
-| Automação de navegador | `playwright-core` priorizando Microsoft Edge nativo (`channel: 'msedge'`) | Todo Windows 10/11 possui Edge instalado; evita inflar o instalador `.exe` com ~150 MB redundantes de Chromium e permite contextos persistentes por plataforma sem controlar mouse/teclado global. |
-| Segurança de credenciais | Electron `safeStorage` (Windows DPAPI) | Chaves Groq e tokens corporativos nunca são gravados em texto puro no SQLite e nunca são enviados ao renderer. |
-| Validação de contratos | `zod` em IPC e saídas JSON da IA | Impede payloads malformados entre renderer/main e rejeita respostas fora do esquema da API Groq. |
+| Automação de navegador | `playwright-core` priorizando Microsoft Edge nativo (`channel: 'msedge'`) | Todo Windows 10/11 possui Edge instalado; evita inflar o instalador `.exe` com ~150 MB redundantes de Chromium. O acesso ao perfil persistente (`browser-profiles/<plataforma>`) é serializado por mutex por plataforma com liberação garantida em `finally`. |
+| Segurança de credenciais | Electron `safeStorage` (Windows DPAPI) | Chaves Groq e tokens corporativos nunca são gravados em texto puro no SQLite, nunca são enviados ao renderer e o arquivo `.local-vault.key` não é criado quando DPAPI está disponível. |
+| Validação de contratos | `zod` estrito em todos os canais IPC (incluindo `PROFILE_SAVE`) | Impede injeção de campos controlados pelo servidor (como `resumeFilePath`), rejeita protocolos não-HTTP e valida todas as respostas estruturadas da IA. |
+| Fila persistente e cotas | Separação entre `paused_quota` e `attempts` de erro | Pausas por esgotamento de cota Groq não consomem tentativas de erro e respeitam `autoResumeAfterQuota`. A detecção de loop improdutivo considera apenas falhas consecutivas da mesma assinatura, permitindo buscas recorrentes contínuas. |
+| Encerramento seguro | Drenagem assíncrona no `before-quit` | Limpa referências de janelas destruídas (`closed`), protege eventos assíncronos contra `isDestroyed()`, fecha contextos Playwright abertos, aguarda tarefas em execução e faz flush do SQLite antes de encerrar. |
 
-## 3. Estudo de viabilidade das integrações (verificado em tempo real)
+## 3. Estudo de viabilidade das integrações
 
 | Plataforma | Status | Método verificado | Limitações conhecidas |
 |---|---|---|---|
-| **Greenhouse** | Ativo (busca + assistido/autônomo) | API pública oficial `api.greenhouse.io/v1/boards/{slug}/jobs?content=true` (HTTP 200) | Requer informar slugs das empresas de interesse. |
-| **Lever** | Ativo (busca + assistido/autônomo) | API pública oficial `api.lever.co/v0/postings/{slug}?mode=json` (HTTP 200) | Requer slugs de empresas. |
-| **Ashby** | Ativo (busca + assistido/autônomo) | API pública oficial `api.ashbyhq.com/posting-api/job-board/{slug}` (HTTP 200) | Requer slugs de empresas. |
-| **Remotive** | Ativo (busca) | API pública oficial `remotive.com/api/remote-jobs` (HTTP 200) | Foco em vagas remotas internacionais/LATAM. |
-| **Arbeitnow** | Ativo (busca) | API pública oficial `arbeitnow.com/api/job-board-api` (HTTP 200) | Desabilitado por padrão (foco Europa/remoto). |
-| **Vagas.com.br** | Ativo (busca) / Somente Assistido | HTML público de listagens (`vagas.com.br/vagas-de-*`, HTTP 200) | Envio de candidatura exige autenticação pessoal do candidato. |
-| **Gupy** | Ativo (busca corporativa) / Somente Assistido | O antigo endpoint global `portal.api.gupy.io/api/v1/jobs` retornou HTTP 404. Implementado suporte a páginas públicas corporativas `*.gupy.io` (`__NEXT_DATA__`, HTTP 200) e à API oficial `api.gupy.io/api/v2/jobs` (com Bearer Token). | Candidatura exige login de candidato e pode apresentar reCAPTCHA; mantida estritamente em modo assistido com intervenção humana. |
+| **Greenhouse** | Ativo (busca + assistido/autônomo) | API pública oficial `api.greenhouse.io/v1/boards/{slug}/jobs?content=true` | Requer informar slugs das empresas de interesse. |
+| **Lever** | Ativo (busca + assistido/autônomo) | API pública oficial `api.lever.co/v0/postings/{slug}?mode=json` | Requer slugs de empresas. |
+| **Ashby** | Ativo (busca + assistido/autônomo) | API pública oficial `api.ashbyhq.com/posting-api/job-board/{slug}` | Requer slugs de empresas. |
+| **Remotive** | Ativo (busca) | API pública oficial `remotive.com/api/remote-jobs` | Foco em vagas remotas internacionais/LATAM. |
+| **Arbeitnow** | Ativo (busca) | API pública oficial `arbeitnow.com/api/job-board-api` | Desabilitado por padrão (foco Europa/remoto). |
+| **Vagas.com.br** | Ativo (busca) / Somente Assistido | HTML público de listagens (`vagas.com.br/vagas-de-*`) | Envio de candidatura exige autenticação pessoal do candidato. |
+| **Gupy** | Ativo (busca corporativa) / Somente Assistido | O antigo endpoint global `portal.api.gupy.io/api/v1/jobs` retornou HTTP 404. Implementado suporte a páginas públicas corporativas `*.gupy.io` (`__NEXT_DATA__`) e à API oficial `api.gupy.io/api/v2/jobs` (com Bearer Token). | Candidatura exige login de candidato e pode apresentar reCAPTCHA; mantida estritamente em modo assistido com intervenção humana. |
 | **Páginas Corporativas** | Ativo (JSON-LD) / Somente Assistido | Leitura de blocos Schema.org `JobPosting` em URLs configuradas pelo usuário | Depende da empresa publicar dados estruturados JSON-LD. |
 | **LinkedIn / Indeed / Glassdoor** | Restrito / Pendente | Não automatizados | Termos de uso, obrigatoriedade de login e defesas Cloudflare/anti-bot. O aplicativo nunca contorna CAPTCHAs ou controles de segurança. |
 
-## 4. Funcionalidades pendentes / escopo futuro
+## 4. Funcionalidades pendentes e validações dependentes de credenciais reais
 
-- Assinatura digital Authenticode do instalador `.exe` (requer certificado EV/OV adquirido pelo publicador para eliminar avisos do Windows SmartScreen).
-- Integração automatizada com LinkedIn, Indeed e Glassdoor condicionada à disponibilização de APIs oficiais autorizadas para candidatos.
-- Exportação de currículos adaptados em PDF estilizado (atualmente gerados em arquivo `.txt` estruturado e limpo para máxima compatibilidade ATS).
+- **Validação em produção com chave Groq real:** a descoberta real de modelos, consumo de tokens em produção e renovação de cabeçalhos `x-ratelimit-*` foram validados com mocks fiéis na suíte automatizada e dependem do cadastro de uma chave `gsk_...` real pelo usuário.
+- **Validação com token Bearer real da Gupy v2 e contas autenticadas em portais:** o fluxo completo de candidatura assistida foi validado em servidor local controlado com Playwright real (para evitar candidaturas reais involuntárias); testes em portais reais dependem das credenciais do candidato.
+- **Assinatura digital Authenticode do instalador `.exe`:** pendente de certificado EV/OV para suprimir alertas do Windows SmartScreen.
+- **Validação visual interativa em Windows 10 separado:** instalação silenciosa, inicialização empacotada (bandeja + SQLite + DPAPI) e desinstalação foram validadas em Windows 11 x64; a validação visual em máquina Windows 10 permanece pendente.
+- **LinkedIn, Indeed e Glassdoor:** permanecem restritos/pendentes de fonte oficial autorizada.
+- **Currículo adaptado em PDF estilizado:** atualmente gerado em `.txt` estruturado para compatibilidade ATS.
