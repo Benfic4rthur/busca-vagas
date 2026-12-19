@@ -1,0 +1,32 @@
+appId: br.com.buscavagas.desktop
+productName: Busca Vagas
+copyright: Copyright © 2026 Arthur Benfica
+directories:
+  output: release
+  buildResources: build
+files:
+  - dist/**/*
+  - dist-electron/**/*
+  - node_modules/sql.js/dist/sql-wasm.wasm
+  - package.json
+asar: true
+asarUnpack:
+  - node_modules/sql.js/dist/sql-wasm.wasm
+win:
+  signAndEditExecutable: false
+  target:
+    - target: nsis
+      arch:
+        - x64
+  icon: build/icon.ico
+  artifactName: Busca-Vagas-Setup-${version}-x64.${ext}
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  perMachine: false
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: Busca Vagas
+  uninstallDisplayName: Busca Vagas
+  language: 1046
+  deleteAppDataOnUninstall: false

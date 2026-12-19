@@ -1,0 +1,1254 @@
+import crypto from 'node:crypto';
+import type {
+  ActivityLogRecord,
+  ApplicationEvidence,
+  ApplicationRecord,
+  ApplicationStatus,
+  AppSettings,
+  CompatibilityAnalysis,
+  DashboardMetrics,
+  GroqApiKeyRecord,
+  GroqQuotaState,
+  GroqUsageSummary,
+  InterventionReason,
+  InterventionRecord,
+  JobRecord,
+  JobStatus,
+  LogLevel,
+  OperationMode,
+  PlatformConfig,
+  PlatformId,
+  ProfessionalProfile,
+  QaMemoryItem,
+  TaskRecord,
+  TaskStatus,
+  TaskType,
+} from '../../shared/types';
+import { maskApiKey, redactSecrets } from '../../shared/security';
+import type { SecretProvider } from '../security/secretStore';
+import type { SqliteDatabase } from './database';
+
+export const DEFAULT_SETTINGS: AppSettings = {
+  theme: 'system',
+  operationMode: 'assisted',
+  minCompatibilityScore: 70,
+  searchIntervalMinutes: 60,
+  maxJobsAnalyzedPerRun: 25,
+  maxApplicationsPerDay: 10,
+  maxConcurrentTasks: 2,
+  maxTokensPerTask: 8000,
+  minimizeToTray: true,
+  notificationsEnabled: true,
+  headlessBrowser: true,
+  modelSimple: 'llama-3.1-8b-instant',
+  modelStandard: 'llama-3.3-70b-versatile',
+  modelComplex: 'llama-3.3-70b-versatile',
+  fallbackModels: ['llama-3.1-8b-instant', 'gemma2-9b-it', 'mixtral-8x7b-32768'],
+  autoResumeAfterQuota: true,
+};
+
+export const DEFAULT_PLATFORMS: PlatformConfig[] = [
+  {
+    id: 'greenhouse',
+    name: 'Greenhouse (API Oficial Pública)',
+    enabled: true,
+    allowAutonomous: false,
+    capabilityStatus: 'active',
+    notes: 'API pública oficial por empresa (sem autenticação) e formulários web padronizados compatíveis com candidatura assistida/autônoma.',
+    targets: ['gitlab', 'datadog', 'cloudflare', 'brex'],
+    maxResultsPerRun: 30,
+  },
+  {
+    id: 'lever',
+    name: 'Lever (API Oficial Pública)',
+    enabled: true,
+    allowAutonomous: false,
+    capabilityStatus: 'active',
+    notes: 'API pública oficial de vagas e formulários HTML acessíveis compatíveis com candidatura assistida/autônoma.',
+    targets: ['palantir', 'netflix'],
+    maxResultsPerRun: 25,
+  },
+  {
+    id: 'ashby',
+    name: 'Ashby (API Oficial Pública)',
+    enabled: true,
+    allowAutonomous: false,
+    capabilityStatus: 'active',
+    notes: 'API pública oficial de quadros de vagas de empresas de tecnologia.',
+    targets: ['linear', 'notion'],
+    maxResultsPerRun: 20,
+  },
+  {
+    id: 'vagas',
+    name: 'Vagas.com.br',
+    enabled: true,
+    allowAutonomous: false,
+    capabilityStatus: 'assisted_only',
+    notes: 'Busca pública no portal brasileiro. Candidatura requer sessão autenticada do candidato (modo assistido).',
+    targets: [],
+    maxResultsPerRun: 25,
+  },
+  {
+    id: 'remotive',
+    name: 'Remotive (Vagas Remotas)',
+    enabled: true,
+    allowAutonomous: false,
+    capabilityStatus: 'active',
+    notes: 'API pública oficial de oportunidades remotas internacionais e LATAM.',
+    targets: [],
+    maxResultsPerRun: 25,
+  },
+  {
+    id: 'arbeitnow',
+    name: 'Arbeitnow (API Pública)',
+    enabled: false,
+    allowAutonomous: false,
+    capabilityStatus: 'active',
+    notes: 'API pública aberta de vagas remotas e europeias.',
+    targets: [],
+    maxResultsPerRun: 20,
+  },
+  {
+    id: 'gupy',
+    name: 'Gupy (Páginas Corporativas *.gupy.io)',
+    enabled: true,
+    allowAutonomous: false,
+    capabilityStatus: 'assisted_only',
+    notes: 'O antigo portal público global retornou HTTP 404 na verificação técnica. O adaptador lê páginas públicas corporativas (*.gupy.io) ou API oficial v2 com token. Candidatura em modo assistido devido a login/reCAPTCHA.',
+    targets: ['gupy'],
+    maxResultsPerRun: 25,
+  },
+  {
+    id: 'corporate',
+    name: 'Páginas Corporativas (JSON-LD)',
+    enabled: false,
+    allowAutonomous: false,
+    capabilityStatus: 'assisted_only',
+    notes: 'Lê vagas estruturadas Schema.org JobPosting em URLs corporativas informadas pelo usuário.',
+    targets: [],
+    maxResultsPerRun: 20,
+  },
+  {
+    id: 'linkedin',
+    name: 'LinkedIn',
+    enabled: false,
+    allowAutonomous: false,
+    capabilityStatus: 'restricted',
+    notes: 'Restrito por termos de uso e controles anti-automação. Mantido apenas para acompanhamento manual/assistido com ação direta do usuário.',
+    targets: [],
+    maxResultsPerRun: 10,
+  },
+  {
+    id: 'indeed',
+    name: 'Indeed',
+    enabled: false,
+    allowAutonomous: false,
+    capabilityStatus: 'restricted',
+    notes: 'API pública de busca restrita a parceiros e proteção Cloudflare ativa. Não contornamos mecanismos anti-bot.',
+    targets: [],
+    maxResultsPerRun: 10,
+  },
+  {
+    id: 'glassdoor',
+    name: 'Glassdoor',
+    enabled: false,
+    allowAutonomous: false,
+    capabilityStatus: 'restricted',
+    notes: 'Exige login e possui bloqueios anti-bot. Integração automatizada adiada até haver fonte autorizada.',
+    targets: [],
+    maxResultsPerRun: 10,
+  },
+];
+
+export function createEmptyProfile(): ProfessionalProfile {
+  return {
+    id: 'primary',
+    fullName: '',
+    email: '',
+    phone: '',
+    location: 'Brasil',
+    linkedinUrl: '',
+    portfolioUrl: '',
+    githubUrl: '',
+    headline: '',
+    summary: '',
+    seniority: 'mid',
+    yearsOfExperience: 0,
+    skills: [],
+    experiences: [],
+    education: [],
+    languages: [{ language: 'Português', level: 'native' }],
+    certifications: [],
+    desiredRoles: [],
+    desiredSalaryMin: null,
+    desiredSalaryCurrency: 'BRL',
+    desiredLocations: ['Brasil', 'Remoto'],
+    workModes: ['remote', 'hybrid'],
+    contractTypes: ['clt', 'pj'],
+    availability: 'Imediata',
+    targetCompanies: [],
+    excludedCompanies: [],
+    excludedKeywords: [],
+    mandatoryKeywords: [],
+    resumeFilePath: null,
+    resumeFileName: null,
+    resumeRawText: '',
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+export function normalizeQuestion(q: string): string {
+  return q
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export class AppRepositories {
+  constructor(
+    private readonly db: SqliteDatabase,
+    private readonly secrets: SecretProvider
+  ) {
+    this.ensureDefaults();
+  }
+
+  private ensureDefaults(): void {
+    const existingSettings = this.db.get<{ value_json: string }>(
+      'SELECT value_json FROM app_settings WHERE key = ?',
+      ['main']
+    );
+    if (!existingSettings) {
+      this.db.run(
+        'INSERT INTO app_settings (key, value_json, updated_at) VALUES (?, ?, ?)',
+        ['main', JSON.stringify(DEFAULT_SETTINGS), new Date().toISOString()]
+      );
+    }
+
+    for (const p of DEFAULT_PLATFORMS) {
+      const exists = this.db.get<{ id: string }>('SELECT id FROM platform_configs WHERE id = ?', [
+        p.id,
+      ]);
+      if (!exists) {
+        this.db.run(
+          'INSERT INTO platform_configs (id, config_json, encrypted_token, updated_at) VALUES (?, ?, NULL, ?)',
+          [p.id, JSON.stringify(p), new Date().toISOString()]
+        );
+      }
+    }
+  }
+
+  // ---- PROFILE ----
+  getProfile(): ProfessionalProfile {
+    const row = this.db.get<{ data_json: string }>('SELECT data_json FROM profile WHERE id = ?', [
+      'primary',
+    ]);
+    if (!row) return createEmptyProfile();
+    return { ...createEmptyProfile(), ...JSON.parse(row.data_json) };
+  }
+
+  saveProfile(profile: Partial<ProfessionalProfile>): ProfessionalProfile {
+    const current = this.getProfile();
+    const merged: ProfessionalProfile = {
+      ...current,
+      ...profile,
+      id: 'primary',
+      updatedAt: new Date().toISOString(),
+    };
+    this.db.run(
+      `INSERT INTO profile (id, data_json, updated_at) VALUES (?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET data_json = excluded.data_json, updated_at = excluded.updated_at`,
+      ['primary', JSON.stringify(merged), merged.updatedAt]
+    );
+    return merged;
+  }
+
+  // ---- SETTINGS ----
+  getSettings(): AppSettings {
+    const row = this.db.get<{ value_json: string }>(
+      'SELECT value_json FROM app_settings WHERE key = ?',
+      ['main']
+    );
+    if (!row) return { ...DEFAULT_SETTINGS };
+    return { ...DEFAULT_SETTINGS, ...JSON.parse(row.value_json) };
+  }
+
+  saveSettings(patch: Partial<AppSettings>): AppSettings {
+    const merged: AppSettings = { ...this.getSettings(), ...patch };
+    this.db.run(
+      `INSERT INTO app_settings (key, value_json, updated_at) VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+      ['main', JSON.stringify(merged), new Date().toISOString()]
+    );
+    return merged;
+  }
+
+  // ---- PLATFORMS ----
+  listPlatforms(): PlatformConfig[] {
+    const rows = this.db.all<{ config_json: string; encrypted_token: string | null }>(
+      'SELECT config_json, encrypted_token FROM platform_configs ORDER BY id ASC'
+    );
+    const order = DEFAULT_PLATFORMS.map((p) => p.id);
+    return rows
+      .map((r) => {
+        const cfg = JSON.parse(r.config_json) as PlatformConfig;
+        return { ...cfg, hasAuthToken: Boolean(r.encrypted_token) };
+      })
+      .sort((a, b) => order.indexOf(a.id) - order.indexOf(b.id));
+  }
+
+  getPlatform(id: PlatformId): { config: PlatformConfig; authToken: string | null } | null {
+    const row = this.db.get<{ config_json: string; encrypted_token: string | null }>(
+      'SELECT config_json, encrypted_token FROM platform_configs WHERE id = ?',
+      [id]
+    );
+    if (!row) return null;
+    const cfg = JSON.parse(row.config_json) as PlatformConfig;
+    let authToken: string | null = null;
+    if (row.encrypted_token) {
+      try {
+        authToken = this.secrets.decrypt(row.encrypted_token);
+      } catch {
+        authToken = null;
+      }
+    }
+    return { config: { ...cfg, hasAuthToken: Boolean(row.encrypted_token) }, authToken };
+  }
+
+  savePlatform(
+    id: PlatformId,
+    patch: Partial<PlatformConfig>,
+    authToken?: string
+  ): PlatformConfig {
+    const existing = this.getPlatform(id);
+    if (!existing) throw new Error(`Plataforma desconhecida: ${id}`);
+    const updated: PlatformConfig = {
+      ...existing.config,
+      ...patch,
+      id,
+    };
+    delete updated.hasAuthToken;
+    const now = new Date().toISOString();
+    if (authToken !== undefined) {
+      const enc = authToken.trim() ? this.secrets.encrypt(authToken.trim()) : null;
+      this.db.run(
+        'UPDATE platform_configs SET config_json = ?, encrypted_token = ?, updated_at = ? WHERE id = ?',
+        [JSON.stringify(updated), enc, now, id]
+      );
+    } else {
+      this.db.run('UPDATE platform_configs SET config_json = ?, updated_at = ? WHERE id = ?', [
+        JSON.stringify(updated),
+        now,
+        id,
+      ]);
+    }
+    return this.getPlatform(id)!.config;
+  }
+
+  // ---- GROQ KEYS, QUOTAS & USAGE ----
+  addGroqKey(label: string, orgGroup: string, rawApiKey: string): GroqApiKeyRecord {
+    const id = crypto.randomUUID();
+    const encrypted = this.secrets.encrypt(rawApiKey.trim());
+    const masked = maskApiKey(rawApiKey);
+    const now = new Date().toISOString();
+    this.db.run(
+      `INSERT INTO groq_keys (id, label, org_group, encrypted_key, masked_key, is_active, is_valid, available_models_json, created_at)
+       VALUES (?, ?, ?, ?, ?, 1, 0, '[]', ?)`,
+      [id, label.trim(), orgGroup.trim() || 'default', encrypted, masked, now]
+    );
+    return this.getGroqKeyById(id)!;
+  }
+
+  listGroqKeys(): GroqApiKeyRecord[] {
+    const rows = this.db.all<{
+      id: string;
+      label: string;
+      org_group: string;
+      masked_key: string;
+      is_active: number;
+      is_valid: number;
+      last_validated_at: string | null;
+      last_error: string | null;
+      available_models_json: string;
+      created_at: string;
+    }>('SELECT id, label, org_group, masked_key, is_active, is_valid, last_validated_at, last_error, available_models_json, created_at FROM groq_keys ORDER BY created_at ASC');
+
+    return rows.map((r) => ({
+      id: r.id,
+      label: r.label,
+      orgGroup: r.org_group,
+      maskedKey: r.masked_key,
+      isActive: r.is_active === 1,
+      isValid: r.is_valid === 1,
+      lastValidatedAt: r.last_validated_at,
+      lastError: r.last_error,
+      availableModels: JSON.parse(r.available_models_json || '[]') as string[],
+      createdAt: r.created_at,
+    }));
+  }
+
+  getGroqKeyById(id: string): GroqApiKeyRecord | null {
+    return this.listGroqKeys().find((k) => k.id === id) ?? null;
+  }
+
+  getDecryptedGroqKey(id: string): string | null {
+    const row = this.db.get<{ encrypted_key: string }>(
+      'SELECT encrypted_key FROM groq_keys WHERE id = ?',
+      [id]
+    );
+    if (!row) return null;
+    return this.secrets.decrypt(row.encrypted_key);
+  }
+
+  updateGroqKeyValidation(
+    id: string,
+    isValid: boolean,
+    availableModels: string[],
+    lastError: string | null
+  ): void {
+    this.db.run(
+      `UPDATE groq_keys SET is_valid = ?, available_models_json = ?, last_validated_at = ?, last_error = ? WHERE id = ?`,
+      [
+        isValid ? 1 : 0,
+        JSON.stringify(availableModels),
+        new Date().toISOString(),
+        lastError ? redactSecrets(lastError) : null,
+        id,
+      ]
+    );
+  }
+
+  toggleGroqKey(id: string, isActive: boolean): void {
+    this.db.run('UPDATE groq_keys SET is_active = ? WHERE id = ?', [isActive ? 1 : 0, id]);
+  }
+
+  deleteGroqKey(id: string): void {
+    this.db.run('DELETE FROM groq_keys WHERE id = ?', [id]);
+  }
+
+  upsertGroqQuota(state: GroqQuotaState): void {
+    this.db.run(
+      `INSERT INTO groq_quotas (
+        org_group, model_id, limit_requests, remaining_requests, reset_requests_at,
+        limit_tokens, remaining_tokens, reset_tokens_at, cooldown_until, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(org_group, model_id) DO UPDATE SET
+        limit_requests = COALESCE(excluded.limit_requests, groq_quotas.limit_requests),
+        remaining_requests = COALESCE(excluded.remaining_requests, groq_quotas.remaining_requests),
+        reset_requests_at = COALESCE(excluded.reset_requests_at, groq_quotas.reset_requests_at),
+        limit_tokens = COALESCE(excluded.limit_tokens, groq_quotas.limit_tokens),
+        remaining_tokens = COALESCE(excluded.remaining_tokens, groq_quotas.remaining_tokens),
+        reset_tokens_at = COALESCE(excluded.reset_tokens_at, groq_quotas.reset_tokens_at),
+        cooldown_until = excluded.cooldown_until,
+        updated_at = excluded.updated_at`,
+      [
+        state.orgGroup,
+        state.modelId,
+        state.limitRequests,
+        state.remainingRequests,
+        state.resetRequestsAt,
+        state.limitTokens,
+        state.remainingTokens,
+        state.resetTokensAt,
+        state.cooldownUntil,
+        state.updatedAt,
+      ]
+    );
+  }
+
+  listGroqQuotas(): GroqQuotaState[] {
+    const rows = this.db.all<{
+      org_group: string;
+      model_id: string;
+      limit_requests: number | null;
+      remaining_requests: number | null;
+      reset_requests_at: string | null;
+      limit_tokens: number | null;
+      remaining_tokens: number | null;
+      reset_tokens_at: string | null;
+      cooldown_until: string | null;
+      updated_at: string;
+    }>('SELECT * FROM groq_quotas ORDER BY updated_at DESC');
+
+    return rows.map((r) => ({
+      orgGroup: r.org_group,
+      modelId: r.model_id,
+      limitRequests: r.limit_requests,
+      remainingRequests: r.remaining_requests,
+      resetRequestsAt: r.reset_requests_at,
+      limitTokens: r.limit_tokens,
+      remainingTokens: r.remaining_tokens,
+      resetTokensAt: r.reset_tokens_at,
+      cooldownUntil: r.cooldown_until,
+      updatedAt: r.updated_at,
+    }));
+  }
+
+  recordGroqUsage(entry: {
+    keyId: string;
+    orgGroup: string;
+    modelId: string;
+    taskName: string;
+    promptTokens: number;
+    completionTokens: number;
+    totalTokens: number;
+    statusCode: number;
+  }): void {
+    this.db.run(
+      `INSERT INTO groq_usage (id, key_id, org_group, model_id, task_name, prompt_tokens, completion_tokens, total_tokens, status_code, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        crypto.randomUUID(),
+        entry.keyId,
+        entry.orgGroup,
+        entry.modelId,
+        entry.taskName,
+        entry.promptTokens,
+        entry.completionTokens,
+        entry.totalTokens,
+        entry.statusCode,
+        new Date().toISOString(),
+      ]
+    );
+  }
+
+  getGroqUsageSummary(): GroqUsageSummary {
+    const total = this.db.get<{
+      reqs: number;
+      prompt: number;
+      completion: number;
+      tokens: number;
+    }>(
+      `SELECT COUNT(*) as reqs, COALESCE(SUM(prompt_tokens), 0) as prompt,
+              COALESCE(SUM(completion_tokens), 0) as completion, COALESCE(SUM(total_tokens), 0) as tokens
+       FROM groq_usage`
+    );
+
+    const todayPrefix = new Date().toISOString().slice(0, 10);
+    const today = this.db.get<{ reqs: number; tokens: number }>(
+      `SELECT COUNT(*) as reqs, COALESCE(SUM(total_tokens), 0) as tokens
+       FROM groq_usage WHERE created_at LIKE ?`,
+      [`${todayPrefix}%`]
+    );
+
+    const byModel = this.db.all<{ model_id: string; reqs: number; tokens: number }>(
+      `SELECT model_id, COUNT(*) as reqs, COALESCE(SUM(total_tokens), 0) as tokens
+       FROM groq_usage GROUP BY model_id ORDER BY tokens DESC`
+    );
+
+    return {
+      totalRequests: Number(total?.reqs ?? 0),
+      totalPromptTokens: Number(total?.prompt ?? 0),
+      totalCompletionTokens: Number(total?.completion ?? 0),
+      totalTokens: Number(total?.tokens ?? 0),
+      todayRequests: Number(today?.reqs ?? 0),
+      todayTokens: Number(today?.tokens ?? 0),
+      byModel: byModel.map((m) => ({
+        modelId: m.model_id,
+        requests: Number(m.reqs),
+        tokens: Number(m.tokens),
+      })),
+    };
+  }
+
+  // ---- JOBS ----
+  upsertJob(job: Omit<JobRecord, 'id' | 'discoveredAt'>): { record: JobRecord; inserted: boolean } {
+    const existing = this.db.get<{ id: string }>('SELECT id FROM jobs WHERE fingerprint = ?', [
+      job.fingerprint,
+    ]);
+    if (existing) {
+      return { record: this.getJobById(existing.id)!, inserted: false };
+    }
+    const id = crypto.randomUUID();
+    const discoveredAt = new Date().toISOString();
+    this.db.run(
+      `INSERT INTO jobs (
+        id, external_id, platform, title, company, location, work_mode, contract_type,
+        salary_text, description, url, apply_url, posted_at, discovered_at,
+        fingerprint, status, discard_reason, score, analysis_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        id,
+        job.externalId,
+        job.platform,
+        job.title,
+        job.company,
+        job.location,
+        job.workMode,
+        job.contractType,
+        job.salaryText,
+        job.description,
+        job.url,
+        job.applyUrl,
+        job.postedAt,
+        discoveredAt,
+        job.fingerprint,
+        job.status,
+        job.discardReason,
+        job.score,
+        job.analysis ? JSON.stringify(job.analysis) : null,
+      ]
+    );
+    return { record: this.getJobById(id)!, inserted: true };
+  }
+
+  private mapJobRow(r: Record<string, unknown>): JobRecord {
+    return {
+      id: String(r.id),
+      externalId: String(r.external_id),
+      platform: r.platform as PlatformId,
+      title: String(r.title),
+      company: String(r.company),
+      location: String(r.location),
+      workMode: r.work_mode as JobRecord['workMode'],
+      contractType: r.contract_type as JobRecord['contractType'],
+      salaryText: r.salary_text ? String(r.salary_text) : null,
+      description: String(r.description),
+      url: String(r.url),
+      applyUrl: String(r.apply_url),
+      postedAt: r.posted_at ? String(r.posted_at) : null,
+      discoveredAt: String(r.discovered_at),
+      fingerprint: String(r.fingerprint),
+      status: r.status as JobStatus,
+      discardReason: r.discard_reason ? String(r.discard_reason) : null,
+      score: r.score !== null && r.score !== undefined ? Number(r.score) : null,
+      analysis: r.analysis_json ? (JSON.parse(String(r.analysis_json)) as CompatibilityAnalysis) : null,
+    };
+  }
+
+  getJobById(id: string): JobRecord | null {
+    const row = this.db.get<Record<string, unknown>>('SELECT * FROM jobs WHERE id = ?', [id]);
+    return row ? this.mapJobRow(row) : null;
+  }
+
+  listJobs(filter?: {
+    status?: string;
+    platform?: string;
+    search?: string;
+    minScore?: number;
+    limit?: number;
+  }): JobRecord[] {
+    const clauses: string[] = [];
+    const params: (string | number)[] = [];
+
+    if (filter?.status && filter.status !== 'all') {
+      clauses.push('status = ?');
+      params.push(filter.status);
+    }
+    if (filter?.platform && filter.platform !== 'all') {
+      clauses.push('platform = ?');
+      params.push(filter.platform);
+    }
+    if (filter?.minScore !== undefined) {
+      clauses.push('score >= ?');
+      params.push(filter.minScore);
+    }
+    if (filter?.search?.trim()) {
+      clauses.push('(LOWER(title) LIKE ? OR LOWER(company) LIKE ? OR LOWER(location) LIKE ?)');
+      const pattern = `%${filter.search.trim().toLowerCase()}%`;
+      params.push(pattern, pattern, pattern);
+    }
+
+    const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+    const limit = filter?.limit ?? 200;
+    const rows = this.db.all<Record<string, unknown>>(
+      `SELECT * FROM jobs ${where} ORDER BY COALESCE(score, -1) DESC, discovered_at DESC LIMIT ?`,
+      [...params, limit]
+    );
+    return rows.map((r) => this.mapJobRow(r));
+  }
+
+  updateJobStatus(id: string, status: JobStatus, discardReason: string | null = null): void {
+    this.db.run('UPDATE jobs SET status = ?, discard_reason = ? WHERE id = ?', [
+      status,
+      discardReason,
+      id,
+    ]);
+  }
+
+  saveJobAnalysis(id: string, analysis: CompatibilityAnalysis, newStatus: JobStatus): void {
+    this.db.run(
+      'UPDATE jobs SET score = ?, analysis_json = ?, status = ?, discard_reason = NULL WHERE id = ?',
+      [analysis.score, JSON.stringify(analysis), newStatus, id]
+    );
+  }
+
+  // ---- APPLICATIONS ----
+  getApplicationByJobId(jobId: string): ApplicationRecord | null {
+    const row = this.db.get<Record<string, unknown>>(
+      'SELECT * FROM applications WHERE job_id = ?',
+      [jobId]
+    );
+    return row ? this.mapApplicationRow(row) : null;
+  }
+
+  getApplicationById(id: string): ApplicationRecord | null {
+    const row = this.db.get<Record<string, unknown>>('SELECT * FROM applications WHERE id = ?', [
+      id,
+    ]);
+    return row ? this.mapApplicationRow(row) : null;
+  }
+
+  private mapApplicationRow(r: Record<string, unknown>): ApplicationRecord {
+    return {
+      id: String(r.id),
+      jobId: String(r.job_id),
+      jobTitle: String(r.job_title),
+      company: String(r.company),
+      platform: r.platform as PlatformId,
+      mode: r.mode as OperationMode,
+      status: r.status as ApplicationStatus,
+      coverLetter: r.cover_letter ? String(r.cover_letter) : null,
+      tailoredResumePath: r.tailored_resume_path ? String(r.tailored_resume_path) : null,
+      filledFields: JSON.parse(String(r.filled_fields_json || '{}')) as Record<string, string>,
+      evidence: r.evidence_json ? (JSON.parse(String(r.evidence_json)) as ApplicationEvidence) : null,
+      errorMessage: r.error_message ? String(r.error_message) : null,
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+      submittedAt: r.submitted_at ? String(r.submitted_at) : null,
+    };
+  }
+
+  createOrUpdateApplication(input: {
+    job: JobRecord;
+    mode: OperationMode;
+    status: ApplicationStatus;
+    coverLetter?: string | null;
+    tailoredResumePath?: string | null;
+    filledFields?: Record<string, string>;
+    evidence?: ApplicationEvidence | null;
+    errorMessage?: string | null;
+    submittedAt?: string | null;
+  }): ApplicationRecord {
+    const existing = this.getApplicationByJobId(input.job.id);
+    const now = new Date().toISOString();
+    if (existing) {
+      if (existing.status === 'confirmed') {
+        // Hard guard against duplicate applications
+        return existing;
+      }
+      this.db.run(
+        `UPDATE applications SET
+          mode = ?, status = ?, cover_letter = ?, tailored_resume_path = ?,
+          filled_fields_json = ?, evidence_json = ?, error_message = ?,
+          updated_at = ?, submitted_at = ?
+         WHERE id = ?`,
+        [
+          input.mode,
+          input.status,
+          input.coverLetter !== undefined ? input.coverLetter : existing.coverLetter,
+          input.tailoredResumePath !== undefined
+            ? input.tailoredResumePath
+            : existing.tailoredResumePath,
+          JSON.stringify(input.filledFields ?? existing.filledFields),
+          input.evidence !== undefined
+            ? input.evidence
+              ? JSON.stringify(input.evidence)
+              : null
+            : existing.evidence
+              ? JSON.stringify(existing.evidence)
+              : null,
+          input.errorMessage !== undefined ? input.errorMessage : existing.errorMessage,
+          now,
+          input.submittedAt !== undefined ? input.submittedAt : existing.submittedAt,
+          existing.id,
+        ]
+      );
+      return this.getApplicationById(existing.id)!;
+    }
+
+    const id = crypto.randomUUID();
+    this.db.run(
+      `INSERT INTO applications (
+        id, job_id, job_title, company, platform, mode, status,
+        cover_letter, tailored_resume_path, filled_fields_json, evidence_json,
+        error_message, created_at, updated_at, submitted_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        id,
+        input.job.id,
+        input.job.title,
+        input.job.company,
+        input.job.platform,
+        input.mode,
+        input.status,
+        input.coverLetter ?? null,
+        input.tailoredResumePath ?? null,
+        JSON.stringify(input.filledFields ?? {}),
+        input.evidence ? JSON.stringify(input.evidence) : null,
+        input.errorMessage ?? null,
+        now,
+        now,
+        input.submittedAt ?? null,
+      ]
+    );
+    return this.getApplicationById(id)!;
+  }
+
+  listApplications(limit = 200): ApplicationRecord[] {
+    const rows = this.db.all<Record<string, unknown>>(
+      'SELECT * FROM applications ORDER BY updated_at DESC LIMIT ?',
+      [limit]
+    );
+    return rows.map((r) => this.mapApplicationRow(r));
+  }
+
+  countTodayApplications(): number {
+    const todayPrefix = new Date().toISOString().slice(0, 10);
+    const row = this.db.get<{ cnt: number }>(
+      `SELECT COUNT(*) as cnt FROM applications WHERE status = 'confirmed' AND submitted_at LIKE ?`,
+      [`${todayPrefix}%`]
+    );
+    return Number(row?.cnt ?? 0);
+  }
+
+  // ---- INTERVENTIONS ----
+  createIntervention(input: {
+    jobId: string;
+    applicationId: string | null;
+    platform: PlatformId;
+    reason: InterventionReason;
+    title: string;
+    question: string;
+    fieldSelector?: string | null;
+    pageUrl?: string | null;
+  }): InterventionRecord {
+    const id = crypto.randomUUID();
+    const now = new Date().toISOString();
+    this.db.run(
+      `INSERT INTO interventions (id, job_id, application_id, platform, reason, title, question, field_selector, page_url, status, save_to_memory, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 1, ?)`,
+      [
+        id,
+        input.jobId,
+        input.applicationId,
+        input.platform,
+        input.reason,
+        input.title,
+        input.question,
+        input.fieldSelector ?? null,
+        input.pageUrl ?? null,
+        now,
+      ]
+    );
+    return this.listInterventions().find((i) => i.id === id)!;
+  }
+
+  listInterventions(status?: 'pending' | 'resolved' | 'dismissed'): InterventionRecord[] {
+    const rows = status
+      ? this.db.all<Record<string, unknown>>(
+          'SELECT * FROM interventions WHERE status = ? ORDER BY created_at DESC',
+          [status]
+        )
+      : this.db.all<Record<string, unknown>>('SELECT * FROM interventions ORDER BY created_at DESC');
+
+    return rows.map((r) => ({
+      id: String(r.id),
+      jobId: String(r.job_id),
+      applicationId: r.application_id ? String(r.application_id) : null,
+      platform: r.platform as PlatformId,
+      reason: r.reason as InterventionReason,
+      title: String(r.title),
+      question: String(r.question),
+      fieldSelector: r.field_selector ? String(r.field_selector) : null,
+      pageUrl: r.page_url ? String(r.page_url) : null,
+      status: r.status as InterventionRecord['status'],
+      userAnswer: r.user_answer ? String(r.user_answer) : null,
+      saveToMemory: Number(r.save_to_memory) === 1,
+      createdAt: String(r.created_at),
+      resolvedAt: r.resolved_at ? String(r.resolved_at) : null,
+    }));
+  }
+
+  resolveIntervention(id: string, answer: string, saveToMemory: boolean): InterventionRecord | null {
+    const item = this.listInterventions().find((i) => i.id === id);
+    if (!item) return null;
+    const now = new Date().toISOString();
+    this.db.run(
+      `UPDATE interventions SET status = 'resolved', user_answer = ?, save_to_memory = ?, resolved_at = ? WHERE id = ?`,
+      [answer, saveToMemory ? 1 : 0, now, id]
+    );
+    if (saveToMemory && item.reason === 'unknown_question') {
+      this.saveQaMemory({
+        questionOriginal: item.question,
+        answer,
+        category: 'form_question',
+        platform: item.platform,
+      });
+    }
+    return this.listInterventions().find((i) => i.id === id) ?? null;
+  }
+
+  dismissIntervention(id: string): void {
+    this.db.run(
+      `UPDATE interventions SET status = 'dismissed', resolved_at = ? WHERE id = ?`,
+      [new Date().toISOString(), id]
+    );
+  }
+
+  // ---- Q&A MEMORY ----
+  saveQaMemory(input: {
+    id?: string;
+    questionOriginal: string;
+    answer: string;
+    category?: string;
+    platform?: string | null;
+  }): QaMemoryItem {
+    const norm = normalizeQuestion(input.questionOriginal);
+    const now = new Date().toISOString();
+    const existing = this.db.get<{ id: string }>(
+      'SELECT id FROM qa_memory WHERE question_normalized = ?',
+      [norm]
+    );
+    const id = input.id ?? existing?.id ?? crypto.randomUUID();
+    this.db.run(
+      `INSERT INTO qa_memory (id, question_normalized, question_original, answer, category, platform, times_used, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 0, ?)
+       ON CONFLICT(question_normalized) DO UPDATE SET
+         question_original = excluded.question_original,
+         answer = excluded.answer,
+         category = excluded.category,
+         platform = excluded.platform,
+         updated_at = excluded.updated_at`,
+      [id, norm, input.questionOriginal.trim(), input.answer.trim(), input.category ?? 'general', input.platform ?? null, now]
+    );
+    return this.listQaMemory().find((q) => q.questionNormalized === norm)!;
+  }
+
+  listQaMemory(): QaMemoryItem[] {
+    const rows = this.db.all<Record<string, unknown>>(
+      'SELECT * FROM qa_memory ORDER BY times_used DESC, updated_at DESC'
+    );
+    return rows.map((r) => ({
+      id: String(r.id),
+      questionNormalized: String(r.question_normalized),
+      questionOriginal: String(r.question_original),
+      answer: String(r.answer),
+      category: String(r.category),
+      platform: r.platform ? String(r.platform) : null,
+      timesUsed: Number(r.times_used),
+      updatedAt: String(r.updated_at),
+    }));
+  }
+
+  findMatchingQaAnswer(question: string): QaMemoryItem | null {
+    const norm = normalizeQuestion(question);
+    if (!norm) return null;
+    const all = this.listQaMemory();
+    const exact = all.find((item) => item.questionNormalized === norm);
+    if (exact) {
+      this.db.run('UPDATE qa_memory SET times_used = times_used + 1 WHERE id = ?', [exact.id]);
+      return exact;
+    }
+
+    // Stopword-filtered token overlap lookup (>= 75% overlap on meaningful words)
+    const STOPWORDS = new Set([
+      'qual', 'quais', 'sua', 'seu', 'suas', 'seus', 'para', 'com', 'dos', 'das', 'que',
+      'uma', 'por', 'voce', 'tem', 'esta', 'este', 'como', 'sobre', 'nos', 'nas',
+      'what', 'your', 'the', 'for', 'are', 'you', 'have', 'with', 'this', 'that', 'from',
+    ]);
+    const extractTokens = (text: string) =>
+      new Set(text.split(' ').filter((w) => w.length >= 3 && !STOPWORDS.has(w)));
+
+    const qTokens = extractTokens(norm);
+    if (qTokens.size === 0) return null;
+    let best: { item: QaMemoryItem; score: number } | null = null;
+    for (const item of all) {
+      const mTokens = extractTokens(item.questionNormalized);
+      if (mTokens.size === 0) continue;
+      let shared = 0;
+      for (const t of qTokens) {
+        if (mTokens.has(t)) shared++;
+      }
+      const minSize = Math.min(qTokens.size, mTokens.size);
+      const overlap =
+        minSize >= 3
+          ? shared / minSize
+          : shared / Math.max(qTokens.size, mTokens.size);
+      if (overlap >= 0.75 && (!best || overlap > best.score)) {
+        best = { item, score: overlap };
+      }
+    }
+    if (best) {
+      this.db.run('UPDATE qa_memory SET times_used = times_used + 1 WHERE id = ?', [best.item.id]);
+      return best.item;
+    }
+    return null;
+  }
+
+  deleteQaMemory(id: string): void {
+    this.db.run('DELETE FROM qa_memory WHERE id = ?', [id]);
+  }
+
+  // ---- NAVIGATION PATTERNS ----
+  saveNavigationPattern(
+    platform: PlatformId,
+    domain: string,
+    stepSignature: string,
+    fieldMappings: Record<string, string>
+  ): void {
+    const now = new Date().toISOString();
+    this.db.run(
+      `INSERT INTO navigation_patterns (id, platform, domain, step_signature, field_mappings_json, success_count, updated_at)
+       VALUES (?, ?, ?, ?, ?, 1, ?)
+       ON CONFLICT(platform, domain, step_signature) DO UPDATE SET
+         field_mappings_json = excluded.field_mappings_json,
+         success_count = navigation_patterns.success_count + 1,
+         updated_at = excluded.updated_at`,
+      [crypto.randomUUID(), platform, domain, stepSignature, JSON.stringify(fieldMappings), now]
+    );
+  }
+
+  getNavigationPattern(
+    platform: PlatformId,
+    domain: string,
+    stepSignature: string
+  ): Record<string, string> | null {
+    const row = this.db.get<{ field_mappings_json: string }>(
+      'SELECT field_mappings_json FROM navigation_patterns WHERE platform = ? AND domain = ? AND step_signature = ?',
+      [platform, domain, stepSignature]
+    );
+    return row ? (JSON.parse(row.field_mappings_json) as Record<string, string>) : null;
+  }
+
+  // ---- TASKS ----
+  enqueueTask(
+    type: TaskType,
+    payload: Record<string, unknown>,
+    maxAttempts = 3,
+    nextRunAt?: string
+  ): TaskRecord {
+    const id = crypto.randomUUID();
+    const now = new Date().toISOString();
+    this.db.run(
+      `INSERT INTO tasks (id, type, payload_json, status, attempts, max_attempts, next_run_at, created_at, updated_at)
+       VALUES (?, ?, ?, 'pending', 0, ?, ?, ?, ?)`,
+      [id, type, JSON.stringify(payload), maxAttempts, nextRunAt ?? now, now, now]
+    );
+    return this.listTasks(500).find((t) => t.id === id)!;
+  }
+
+  listTasks(limit = 200): TaskRecord[] {
+    const rows = this.db.all<Record<string, unknown>>(
+      'SELECT * FROM tasks ORDER BY created_at DESC LIMIT ?',
+      [limit]
+    );
+    return rows.map((r) => ({
+      id: String(r.id),
+      type: r.type as TaskType,
+      payload: JSON.parse(String(r.payload_json || '{}')) as Record<string, unknown>,
+      status: r.status as TaskStatus,
+      attempts: Number(r.attempts),
+      maxAttempts: Number(r.max_attempts),
+      nextRunAt: String(r.next_run_at),
+      lastError: r.last_error ? String(r.last_error) : null,
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    }));
+  }
+
+  claimNextDueTask(): TaskRecord | null {
+    const now = new Date().toISOString();
+    const row = this.db.get<Record<string, unknown>>(
+      `SELECT * FROM tasks
+       WHERE status IN ('pending', 'paused_quota') AND next_run_at <= ?
+       ORDER BY created_at ASC LIMIT 1`,
+      [now]
+    );
+    if (!row) return null;
+    const id = String(row.id);
+    this.db.run(
+      `UPDATE tasks SET status = 'running', attempts = attempts + 1, updated_at = ? WHERE id = ?`,
+      [now, id]
+    );
+    return this.listTasks(500).find((t) => t.id === id) ?? null;
+  }
+
+  updateTaskStatus(
+    id: string,
+    status: TaskStatus,
+    options?: { nextRunAt?: string; lastError?: string | null }
+  ): void {
+    const now = new Date().toISOString();
+    this.db.run(
+      `UPDATE tasks SET status = ?, next_run_at = COALESCE(?, next_run_at), last_error = ?, updated_at = ? WHERE id = ?`,
+      [
+        status,
+        options?.nextRunAt ?? null,
+        options?.lastError !== undefined
+          ? options.lastError
+            ? redactSecrets(options.lastError)
+            : null
+          : null,
+        now,
+        id,
+      ]
+    );
+  }
+
+  recoverInterruptedTasks(): number {
+    const running = this.db.all<{ id: string }>(
+      `SELECT id FROM tasks WHERE status = 'running'`
+    );
+    if (running.length === 0) return 0;
+    const now = new Date().toISOString();
+    this.db.run(
+      `UPDATE tasks SET status = 'pending', next_run_at = ?, last_error = 'Recuperada após reinicialização do aplicativo', updated_at = ?
+       WHERE status = 'running'`,
+      [now, now]
+    );
+    return running.length;
+  }
+
+  // ---- ACTIVITY LOGS ----
+  addLog(
+    level: LogLevel,
+    module: string,
+    message: string,
+    options?: { platform?: PlatformId | null; details?: Record<string, unknown> | null }
+  ): ActivityLogRecord {
+    const id = crypto.randomUUID();
+    const createdAt = new Date().toISOString();
+    const safeMsg = redactSecrets(message);
+    const safeDetails = options?.details
+      ? JSON.parse(redactSecrets(JSON.stringify(options.details)))
+      : null;
+
+    this.db.run(
+      `INSERT INTO activity_logs (id, level, module, platform, message, details_json, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      [
+        id,
+        level,
+        module,
+        options?.platform ?? null,
+        safeMsg,
+        safeDetails ? JSON.stringify(safeDetails) : null,
+        createdAt,
+      ]
+    );
+
+    return {
+      id,
+      level,
+      module,
+      platform: options?.platform ?? null,
+      message: safeMsg,
+      details: safeDetails,
+      createdAt,
+    };
+  }
+
+  listLogs(limit = 200): ActivityLogRecord[] {
+    const rows = this.db.all<Record<string, unknown>>(
+      'SELECT * FROM activity_logs ORDER BY created_at DESC LIMIT ?',
+      [limit]
+    );
+    return rows.map((r) => ({
+      id: String(r.id),
+      level: r.level as LogLevel,
+      module: String(r.module),
+      platform: r.platform ? (r.platform as PlatformId) : null,
+      message: String(r.message),
+      details: r.details_json ? (JSON.parse(String(r.details_json)) as Record<string, unknown>) : null,
+      createdAt: String(r.created_at),
+    }));
+  }
+
+  // ---- DASHBOARD METRICS ----
+  getDashboardMetrics(): DashboardMetrics {
+    const settings = this.getSettings();
+    const jobs = this.listJobs({ limit: 5000 });
+    const apps = this.listApplications(5000);
+    const pendingInterventions = this.listInterventions('pending').length;
+
+    const analyzed = jobs.filter((j) => j.score !== null);
+    const highFit = analyzed.filter((j) => (j.score ?? 0) >= settings.minCompatibilityScore);
+    const discarded = jobs.filter((j) => j.status === 'discarded' || j.status === 'filtered_out' || j.status === 'expired');
+    const confirmedApps = apps.filter((a) => a.status === 'confirmed').length;
+    const awaitingApproval = apps.filter((a) => a.status === 'awaiting_approval').length;
+    const avgScore =
+      analyzed.length > 0
+        ? Math.round(analyzed.reduce((acc, j) => acc + (j.score ?? 0), 0) / analyzed.length)
+        : 0;
+
+    const platformMap = new Map<PlatformId, { count: number; scoreSum: number; scored: number }>();
+    for (const j of jobs) {
+      const curr = platformMap.get(j.platform) ?? { count: 0, scoreSum: 0, scored: 0 };
+      curr.count++;
+      if (j.score !== null) {
+        curr.scoreSum += j.score;
+        curr.scored++;
+      }
+      platformMap.set(j.platform, curr);
+    }
+
+    const byPlatform = Array.from(platformMap.entries()).map(([platform, v]) => ({
+      platform,
+      count: v.count,
+      avgScore: v.scored > 0 ? Math.round(v.scoreSum / v.scored) : 0,
+    }));
+
+    return {
+      totalJobs: jobs.length,
+      analyzedJobs: analyzed.length,
+      highFitJobs: highFit.length,
+      discardedJobs: discarded.length,
+      confirmedApplications: confirmedApps,
+      awaitingApproval,
+      pendingInterventions,
+      averageScore: avgScore,
+      todayApplications: this.countTodayApplications(),
+      maxApplicationsPerDay: settings.maxApplicationsPerDay,
+      byPlatform,
+      funnel: [
+        { stage: 'Encontradas', count: jobs.length },
+        { stage: 'Analisadas', count: analyzed.length },
+        { stage: 'Compatíveis', count: highFit.length },
+        { stage: 'Preparadas', count: apps.length },
+        { stage: 'Confirmadas', count: confirmedApps },
+      ],
+    };
+  }
+
+  // ---- PRIVACY (EXPORT & PURGE) ----
+  exportAllUserData(): Record<string, unknown> {
+    return {
+      exportedAt: new Date().toISOString(),
+      note: 'Chaves de API criptografadas e tokens não são incluídos em texto puro na exportação.',
+      profile: this.getProfile(),
+      settings: this.getSettings(),
+      qaMemory: this.listQaMemory(),
+      jobs: this.listJobs({ limit: 5000 }),
+      applications: this.listApplications(5000),
+      interventions: this.listInterventions(),
+      groqKeysMetadata: this.listGroqKeys(),
+      groqQuotas: this.listGroqQuotas(),
+      groqUsage: this.getGroqUsageSummary(),
+      activityLogs: this.listLogs(1000),
+    };
+  }
+
+  purgeAllUserData(): void {
+    this.db.transaction(() => {
+      for (const table of [
+        'profile',
+        'groq_keys',
+        'groq_quotas',
+        'groq_usage',
+        'applications',
+        'interventions',
+        'jobs',
+        'qa_memory',
+        'navigation_patterns',
+        'tasks',
+        'activity_logs',
+      ]) {
+        this.db.run(`DELETE FROM ${table}`);
+      }
+    });
+    this.ensureDefaults();
+  }
+}

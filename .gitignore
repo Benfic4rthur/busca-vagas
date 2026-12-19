@@ -1,0 +1,62 @@
+# Dependencies
+node_modules/
+
+# Build & distribution outputs
+dist/
+dist-electron/
+release/
+out/
+coverage/
+.vite/
+
+# Environment & secrets (NEVER commit)
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.p12
+*.pfx
+secrets.*
+credentials.*
+
+# Local databases & runtime data (NEVER commit)
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+data/
+user-data/
+playwright-data/
+browser-profiles/
+cookies/
+sessions/
+storage-state*.json
+
+# Resumes & personal documents (NEVER commit)
+*.pdf
+*.docx
+*.doc
+!docs/**/*.pdf
+resumes/
+curriculos/
+exports/
+
+# Logs & temporary files
+logs/
+*.log
+npm-debug.log*
+tmp/
+temp/
+.cache/
+test-results/
+playwright-report/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/*
+!.vscode/extensions.json
+.idea/

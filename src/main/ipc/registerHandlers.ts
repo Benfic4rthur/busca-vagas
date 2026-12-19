@@ -1,0 +1,196 @@
+import fs from 'node:fs';
+import { dialog, ipcMain, shell, type BrowserWindow } from 'electron';
+import {
+  AddGroqKeySchema,
+  IdSchema,
+  IPC_CHANNELS,
+  JobsFilterSchema,
+  ResolveInterventionSchema,
+  SavePlatformSchema,
+  SaveQaSchema,
+  SaveSettingsSchema,
+  ToggleKeySchema,
+  UpdateJobStatusSchema,
+} from '../../shared/ipc';
+import { isSafeHttpUrl } from '../../shared/security';
+import type { ProfessionalProfile } from '../../shared/types';
+import type { AppRepositories } from '../db/repositories';
+import type { GroqManager } from '../groq/manager';
+import type { JobAgentOrchestrator } from '../orchestrator/orchestrator';
+
+export function registerIpcHandlers(deps: {
+  repos: AppRepositories;
+  groq: GroqManager;
+  orchestrator: JobAgentOrchestrator;
+  getWindow: () => BrowserWindow | null;
+}): void {
+  const { repos, groq, orchestrator, getWindow } = deps;
+
+  // Dashboard & Agent
+  ipcMain.handle(IPC_CHANNELS.DASHBOARD_GET, () => repos.getDashboardMetrics());
+  ipcMain.handle(IPC_CHANNELS.AGENT_STATUS, () => orchestrator.getStatus());
+  ipcMain.handle(IPC_CHANNELS.AGENT_START, () => orchestrator.start());
+  ipcMain.handle(IPC_CHANNELS.AGENT_PAUSE, () => orchestrator.pause());
+  ipcMain.handle(IPC_CHANNELS.AGENT_STOP, () => orchestrator.stop());
+  ipcMain.handle(IPC_CHANNELS.AGENT_RUN_SEARCH_NOW, () => {
+    orchestrator.triggerSearchNow();
+    return { ok: true };
+  });
+  ipcMain.handle(IPC_CHANNELS.AGENT_ANALYZE_JOB, async (_, rawId: unknown) => {
+    const jobId = IdSchema.parse(rawId);
+    await orchestrator.analyzeSingleJob(jobId);
+    return { ok: true };
+  });
+  ipcMain.handle(IPC_CHANNELS.AGENT_PREPARE_APPLY, async (_, rawId: unknown) => {
+    const jobId = IdSchema.parse(rawId);
+    await orchestrator.prepareOrSubmitApplication(jobId, false);
+    return { ok: true };
+  });
+  ipcMain.handle(IPC_CHANNELS.AGENT_APPROVE_SUBMIT, async (_, rawId: unknown) => {
+    const jobId = IdSchema.parse(rawId);
+    await orchestrator.prepareOrSubmitApplication(jobId, true);
+    return { ok: true };
+  });
+  ipcMain.handle(IPC_CHANNELS.AGENT_CANCEL_APPLICATION, (_, rawId: unknown) => {
+    const appId = IdSchema.parse(rawId);
+    const existing = repos.getApplicationById(appId);
+    if (existing && existing.status !== 'confirmed') {
+      const job = repos.getJobById(existing.jobId);
+      if (job) {
+        repos.createOrUpdateApplication({ job, mode: existing.mode, status: 'cancelled' });
+        repos.updateJobStatus(job.id, 'analyzed');
+      }
+    }
+    return { ok: true };
+  });
+
+  // Profile & Resume
+  ipcMain.handle(IPC_CHANNELS.PROFILE_GET, () => orchestrator.profileService.getProfile());
+  ipcMain.handle(IPC_CHANNELS.PROFILE_SAVE, (_, patch: Partial<ProfessionalProfile>) =>
+    orchestrator.profileService.saveProfile(patch)
+  );
+  ipcMain.handle(IPC_CHANNELS.PROFILE_IMPORT_RESUME_DIALOG, async () => {
+    const win = getWindow();
+    const res = await dialog.showOpenDialog(win ?? undefined!, {
+      title: 'Selecionar currículo (PDF ou DOCX)',
+      properties: ['openFile'],
+      filters: [{ name: 'Currículos', extensions: ['pdf', 'docx', 'txt'] }],
+    });
+    if (res.canceled || res.filePaths.length === 0) {
+      return { cancelled: true };
+    }
+    const imported = await orchestrator.profileService.importResumeFile(res.filePaths[0]);
+    return { cancelled: false, ...imported };
+  });
+  ipcMain.handle(IPC_CHANNELS.PROFILE_PARSE_WITH_AI, () =>
+    orchestrator.profileService.structureProfileWithAi()
+  );
+
+  // Q&A Memory
+  ipcMain.handle(IPC_CHANNELS.QA_LIST, () => repos.listQaMemory());
+  ipcMain.handle(IPC_CHANNELS.QA_SAVE, (_, raw: unknown) => {
+    const data = SaveQaSchema.parse(raw);
+    return repos.saveQaMemory(data);
+  });
+  ipcMain.handle(IPC_CHANNELS.QA_DELETE, (_, rawId: unknown) => {
+    repos.deleteQaMemory(IdSchema.parse(rawId));
+    return { ok: true };
+  });
+
+  // Groq API Manager
+  ipcMain.handle(IPC_CHANNELS.GROQ_LIST_KEYS, () => groq.listKeys());
+  ipcMain.handle(IPC_CHANNELS.GROQ_ADD_KEY, async (_, raw: unknown) => {
+    const data = AddGroqKeySchema.parse(raw);
+    return groq.addAndValidateKey(data.label, data.orgGroup, data.apiKey);
+  });
+  ipcMain.handle(IPC_CHANNELS.GROQ_VALIDATE_KEY, (_, rawId: unknown) =>
+    groq.validateKey(IdSchema.parse(rawId))
+  );
+  ipcMain.handle(IPC_CHANNELS.GROQ_TOGGLE_KEY, (_, raw: unknown) => {
+    const data = ToggleKeySchema.parse(raw);
+    groq.toggleKey(data.id, data.isActive);
+    return { ok: true };
+  });
+  ipcMain.handle(IPC_CHANNELS.GROQ_DELETE_KEY, (_, rawId: unknown) => {
+    groq.deleteKey(IdSchema.parse(rawId));
+    return { ok: true };
+  });
+  ipcMain.handle(IPC_CHANNELS.GROQ_LIST_MODELS, () => groq.listAvailableModels());
+  ipcMain.handle(IPC_CHANNELS.GROQ_REFRESH_MODELS, () => groq.refreshAllModels());
+  ipcMain.handle(IPC_CHANNELS.GROQ_GET_QUOTAS, () => groq.listQuotas());
+  ipcMain.handle(IPC_CHANNELS.GROQ_GET_USAGE, () => groq.getUsageSummary());
+
+  // Jobs
+  ipcMain.handle(IPC_CHANNELS.JOBS_LIST, (_, rawFilter: unknown) => {
+    const filter = JobsFilterSchema.parse(rawFilter);
+    return repos.listJobs(filter);
+  });
+  ipcMain.handle(IPC_CHANNELS.JOBS_GET, (_, rawId: unknown) =>
+    repos.getJobById(IdSchema.parse(rawId))
+  );
+  ipcMain.handle(IPC_CHANNELS.JOBS_UPDATE_STATUS, (_, raw: unknown) => {
+    const data = UpdateJobStatusSchema.parse(raw);
+    repos.updateJobStatus(data.id, data.status, data.discardReason ?? null);
+    return { ok: true };
+  });
+  ipcMain.handle(IPC_CHANNELS.JOBS_OPEN_EXTERNAL, async (_, rawUrl: unknown) => {
+    const url = String(rawUrl ?? '');
+    if (!isSafeHttpUrl(url)) {
+      throw new Error('URL externa bloqueada por política de segurança.');
+    }
+    await shell.openExternal(url);
+    return { ok: true };
+  });
+
+  // Applications & Interventions
+  ipcMain.handle(IPC_CHANNELS.APPLICATIONS_LIST, () => repos.listApplications());
+  ipcMain.handle(IPC_CHANNELS.INTERVENTIONS_LIST, () => repos.listInterventions());
+  ipcMain.handle(IPC_CHANNELS.INTERVENTIONS_RESOLVE, (_, raw: unknown) => {
+    const data = ResolveInterventionSchema.parse(raw);
+    const resolved = repos.resolveIntervention(data.id, data.answer, data.saveToMemory);
+    if (resolved) {
+      orchestrator.taskQueue.enqueue('prepare_application', { jobId: resolved.jobId });
+    }
+    return resolved;
+  });
+  ipcMain.handle(IPC_CHANNELS.INTERVENTIONS_DISMISS, (_, rawId: unknown) => {
+    repos.dismissIntervention(IdSchema.parse(rawId));
+    return { ok: true };
+  });
+
+  // Settings, Platforms, Logs, Tasks, Privacy
+  ipcMain.handle(IPC_CHANNELS.SETTINGS_GET, () => repos.getSettings());
+  ipcMain.handle(IPC_CHANNELS.SETTINGS_SAVE, (_, raw: unknown) => {
+    const patch = SaveSettingsSchema.parse(raw);
+    return repos.saveSettings(patch);
+  });
+  ipcMain.handle(IPC_CHANNELS.PLATFORMS_LIST, () => repos.listPlatforms());
+  ipcMain.handle(IPC_CHANNELS.PLATFORMS_SAVE, (_, raw: unknown) => {
+    const data = SavePlatformSchema.parse(raw);
+    const { authToken, ...rest } = data;
+    return repos.savePlatform(data.id, rest, authToken);
+  });
+  ipcMain.handle(IPC_CHANNELS.LOGS_LIST, () => repos.listLogs(300));
+  ipcMain.handle(IPC_CHANNELS.TASKS_LIST, () => repos.listTasks(200));
+
+  ipcMain.handle(IPC_CHANNELS.DATA_EXPORT, async () => {
+    const win = getWindow();
+    const saveRes = await dialog.showSaveDialog(win ?? undefined!, {
+      title: 'Exportar dados locais do Busca Vagas',
+      defaultPath: `busca-vagas-export-${new Date().toISOString().slice(0, 10)}.json`,
+      filters: [{ name: 'JSON', extensions: ['json'] }],
+    });
+    if (saveRes.canceled || !saveRes.filePath) return { cancelled: true };
+    const payload = repos.exportAllUserData();
+    fs.writeFileSync(saveRes.filePath, JSON.stringify(payload, null, 2), 'utf8');
+    repos.addLog('info', 'privacy', 'Dados pessoais exportados localmente pelo usuário.');
+    return { cancelled: false, filePath: saveRes.filePath };
+  });
+
+  ipcMain.handle(IPC_CHANNELS.DATA_PURGE_ALL, () => {
+    orchestrator.stop();
+    repos.purgeAllUserData();
+    repos.addLog('warn', 'privacy', 'Todos os dados locais foram excluídos por solicitação do usuário.');
+    return { ok: true };
+  });
+}
