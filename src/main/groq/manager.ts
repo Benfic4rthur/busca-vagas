@@ -846,6 +846,8 @@ export class GroqManager {
     temperature?: number;
     maxTokens?: number;
     jsonMode?: boolean;
+    /** Only sent to models that support it (gpt-oss). Defaults to 'low' for simple tasks to save tokens. */
+    reasoningEffort?: 'low' | 'medium' | 'high';
   }): Promise<GroqExecutionResult> {
     const settings = this.repos.getSettings();
     const taskType = inferTaskType(params.taskName, params.complexity, params.taskType);
@@ -1002,6 +1004,7 @@ export class GroqManager {
             temperature: params.temperature,
             maxTokens: params.maxTokens,
             jsonMode: params.jsonMode,
+            reasoningEffort: params.reasoningEffort ?? (params.complexity === 'simple' ? 'low' : undefined),
           });
 
           const updatedKey = this.applyDetectedIdentity(key.id, response.identity) ?? key;

@@ -115,7 +115,62 @@ export interface ProfessionalProfile {
   resumeFilePath: string | null;
   resumeFileName: string | null;
   resumeRawText: string;
+  /** English resume kept side by side with the Portuguese one (used for English-language jobs). */
+  resumeEnFilePath: string | null;
+  resumeEnFileName: string | null;
+  resumeEnRawText: string;
+  /**
+   * Long private knowledge base about the candidate (up to ~30k chars). Never attached as a resume
+   * and never sent whole to AI: only the snippets relevant to the current job/question are retrieved.
+   */
+  detailedProfile: string;
   updatedAt: string;
+}
+
+export type ResumeLanguage = 'pt' | 'en';
+
+/** Protected personal data stored encrypted (DPAPI) outside the profile JSON. */
+export interface PersonalVaultData {
+  cpf: string;
+  rg: string;
+  birthDate: string;
+  nationality: string;
+  addressStreet: string;
+  addressNumber: string;
+  addressComplement: string;
+  addressDistrict: string;
+  addressCity: string;
+  addressState: string;
+  addressZip: string;
+  secondaryEmail: string;
+  secondaryPhone: string;
+  pcdInfo: string;
+  otherDocuments: string;
+}
+
+export type AgentRuleKind =
+  | 'prioritize_work_mode'
+  | 'min_salary'
+  | 'exclude_keyword'
+  | 'prioritize_keyword'
+  | 'exclude_company'
+  | 'free_text';
+
+export interface AgentRule {
+  id: string;
+  kind: AgentRuleKind;
+  payload: Record<string, unknown>;
+  sourceText: string;
+  active: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AgentChatMessage {
+  id: string;
+  role: 'user' | 'agent';
+  content: string;
+  createdAt: string;
 }
 
 export interface QaMemoryItem {
@@ -402,6 +457,8 @@ export type PlatformId =
   | 'arbeitnow'
   | 'vagas'
   | 'gupy'
+  | 'infojobs'
+  | 'inhire'
   | 'corporate'
   | 'linkedin'
   | 'indeed'
@@ -509,10 +566,23 @@ export interface ApplicationRecord {
   approvalFormHash: string | null;
   approvalUsedAt: string | null;
   submittedLocalDate: string | null;
+  /** Recruiter-side outcome after submission (updated by the user or by authorized integrations). */
+  outcome: ApplicationOutcome;
+  outcomeUpdatedAt: string | null;
+  resumeLanguage: ResumeLanguage | null;
   createdAt: string;
   updatedAt: string;
   submittedAt: string | null;
 }
+
+export type ApplicationOutcome =
+  | 'none'
+  | 'in_process'
+  | 'interview'
+  | 'offer'
+  | 'rejected'
+  | 'no_response'
+  | 'closed';
 
 export type InterventionReason =
   | 'unknown_question'
@@ -617,9 +687,23 @@ export interface AgentRuntimeStatus {
   pausedQuotaTasks: number;
   deferredDailyLimitTasks: number;
   nextQuotaResumeAt: string | null;
+  /** Slots used today for the daily limit (confirmed + pending verification + in-flight). */
   todayApplications: number;
+  /** Only submissions confirmed by the platform today. */
+  todayConfirmedApplications: number;
+  /** Submissions sent today still lacking conclusive evidence. */
+  todayPendingVerification: number;
   todayAnalyzed: number;
   lastCycleAt: string | null;
+}
+
+export interface DashboardFilter {
+  platform?: string;
+  company?: string;
+  role?: string;
+  status?: string;
+  /** Last N days (by discovery date). Undefined/0 = all time. */
+  periodDays?: number;
 }
 
 export interface DashboardMetrics {
@@ -627,13 +711,60 @@ export interface DashboardMetrics {
   analyzedJobs: number;
   highFitJobs: number;
   discardedJobs: number;
+  closedJobs: number;
+  inQueueJobs: number;
+  pendingEvaluationJobs: number;
   confirmedApplications: number;
   awaitingApproval: number;
   pendingVerificationApplications: number;
   pendingInterventions: number;
+  processesStarted: number;
+  responseRate: number;
   averageScore: number;
+  /** Slots used today for the daily limit (includes unconfirmed sends). */
   todayApplications: number;
+  todayConfirmedApplications: number;
+  todayPendingVerification: number;
   maxApplicationsPerDay: number;
-  byPlatform: Array<{ platform: PlatformId; count: number; avgScore: number }>;
+  byPlatform: Array<{
+    platform: PlatformId;
+    count: number;
+    avgScore: number;
+    analyzed: number;
+    applied: number;
+    conversion: number;
+  }>;
   funnel: Array<{ stage: string; count: number }>;
+  daily: Array<{ date: string; found: number; analyzed: number; applied: number }>;
+  discardReasons: Array<{ reason: string; count: number }>;
+  scoreBuckets: Array<{ range: string; count: number }>;
+  outcomes: Array<{ outcome: ApplicationOutcome; count: number }>;
+  taskHistory: Array<{ type: TaskType; completed: number; failed: number; pending: number }>;
+  recentErrors: Array<{ createdAt: string; module: string; message: string }>;
+  aiCache: { entries: number; hits: number; estimatedTokensSaved: number };
+  filter: DashboardFilter;
+}
+
+export interface EmailMonitorConfig {
+  enabled: boolean;
+  provider: 'gmail' | 'outlook' | 'custom';
+  host: string;
+  port: number;
+  username: string;
+  folder: string;
+  hasPassword: boolean;
+  lastSyncAt: string | null;
+  lastError: string | null;
+}
+
+export interface EmailMonitorEvent {
+  id: string;
+  messageId: string;
+  applicationId: string;
+  sender: string;
+  subject: string;
+  receivedAt: string;
+  classifiedOutcome: ApplicationOutcome;
+  summary: string;
+  createdAt: string;
 }

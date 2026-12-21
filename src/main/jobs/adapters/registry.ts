@@ -4,6 +4,8 @@ import { AshbyAdapter } from './ashbyAdapter';
 import { CorporateJsonLdAdapter } from './corporateAdapter';
 import { GreenhouseAdapter } from './greenhouseAdapter';
 import { GupyAdapter } from './gupyAdapter';
+import { InfoJobsAdapter } from './infojobsAdapter';
+import { InHireAdapter } from './inhireAdapter';
 import { LeverAdapter } from './leverAdapter';
 import { ArbeitnowAdapter, RemotiveAdapter } from './remotiveAdapter';
 import { VagasAdapter } from './vagasAdapter';
@@ -36,6 +38,8 @@ export function createDefaultAdapterRegistry(): JobAdapterRegistry {
   registry.register(new ArbeitnowAdapter());
   registry.register(new VagasAdapter());
   registry.register(new GupyAdapter());
+  registry.register(new InfoJobsAdapter());
+  registry.register(new InHireAdapter());
   registry.register(new CorporateJsonLdAdapter());
   registry.register(
     new RestrictedPlatformAdapter(

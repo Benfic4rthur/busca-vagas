@@ -34,6 +34,8 @@ describe('E2E Controlled Application Flow (Playwright Real Browser)', () => {
   let mutableFormVersion = 1;
   let mutableSubmittedCount = 0;
   let autoFormSubmittedCount = 0;
+  const enFormBodies: string[] = [];
+  const docFormPayloads: Array<Record<string, string>> = [];
 
   beforeAll(async () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bv-e2e-'));
@@ -207,6 +209,102 @@ describe('E2E Controlled Application Flow (Playwright Real Browser)', () => {
         autoFormSubmittedCount++;
         req.resume();
         req.on('end', () => {
+          res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+          res.end(`<html><body><div role="status">Candidatura enviada com sucesso!</div></body></html>`);
+        });
+        return;
+      }
+
+      if (req.url === '/en-form' && req.method === 'GET') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(`
+          <!doctype html>
+          <html lang="en">
+            <body>
+              <h1>Senior Software Engineer</h1>
+              <form method="POST" action="/en-confirmed" enctype="multipart/form-data">
+                <label for="en_name">Full name</label>
+                <input id="en_name" name="full_name" type="text" required />
+                <label for="en_email">Email</label>
+                <input id="en_email" name="email" type="email" required />
+                <label for="en_cpf">Brazilian tax ID (CPF)</label>
+                <input id="en_cpf" name="cpf" type="text" required />
+                <label for="en_resume">Resume</label>
+                <input id="en_resume" name="resume" type="file" />
+                <button type="submit">Submit application</button>
+              </form>
+            </body>
+          </html>
+        `);
+        return;
+      }
+
+      if (req.url === '/en-confirmed' && req.method === 'POST') {
+        const chunks: Buffer[] = [];
+        req.on('data', (c: Buffer) => chunks.push(c));
+        req.on('end', () => {
+          enFormBodies.push(Buffer.concat(chunks).toString('utf8'));
+          res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+          res.end(`<html><body><div role="status">Thank you for applying! Your application has been submitted.</div></body></html>`);
+        });
+        return;
+      }
+
+      if (req.url === '/doc-vault-form' && req.method === 'GET') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(`
+          <!doctype html>
+          <html lang="pt-BR">
+            <body>
+              <h1>Formulário com Documento (Cofre)</h1>
+              <form method="POST" action="/doc-confirmed">
+                <label for="dv_name">Nome completo</label>
+                <input id="dv_name" name="full_name" type="text" required />
+                <label for="dv_email">E-mail</label>
+                <input id="dv_email" name="email" type="email" required />
+                <label for="dv_cpf">CPF</label>
+                <input id="dv_cpf" name="cpf" type="text" required />
+                <button type="submit">Enviar candidatura</button>
+              </form>
+            </body>
+          </html>
+        `);
+        return;
+      }
+
+      if (req.url === '/doc-onetime-form' && req.method === 'GET') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(`
+          <!doctype html>
+          <html lang="pt-BR">
+            <body>
+              <h1>Formulário com Documento (Uso Único)</h1>
+              <form method="POST" action="/doc-confirmed">
+                <label for="do_name">Nome completo</label>
+                <input id="do_name" name="full_name" type="text" required />
+                <label for="do_email">E-mail</label>
+                <input id="do_email" name="email" type="email" required />
+                <label for="do_rg">RG</label>
+                <input id="do_rg" name="rg" type="text" required />
+                <label for="do_pcd">Você é PcD (pessoa com deficiência)?</label>
+                <input id="do_pcd" name="pcd" type="text" required />
+                <button type="submit">Enviar candidatura</button>
+              </form>
+            </body>
+          </html>
+        `);
+        return;
+      }
+
+      if (req.url === '/doc-confirmed' && req.method === 'POST') {
+        const chunks: Buffer[] = [];
+        req.on('data', (c: Buffer) => chunks.push(c));
+        req.on('end', () => {
+          const rawBody = Buffer.concat(chunks).toString('utf8');
+          const params = new URLSearchParams(rawBody);
+          const parsed: Record<string, string> = {};
+          for (const [k, v] of params.entries()) parsed[k] = v;
+          docFormPayloads.push(parsed);
           res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
           res.end(`<html><body><div role="status">Candidatura enviada com sucesso!</div></body></html>`);
         });
@@ -655,4 +753,234 @@ describe('E2E Controlled Application Flow (Playwright Real Browser)', () => {
       .find((i) => i.jobId === captchaJob.id);
     expect(captchaIntervention?.reason).toBe('captcha');
   }, 30000);
+
+  it('attaches the English resume to an English job and types protected documents without storing them in clear', async () => {
+    repos.saveSettings({ operationMode: 'assisted' });
+    const resumesDir = path.join(tmpDir, 'resumes');
+    fs.mkdirSync(resumesDir, { recursive: true });
+    const enResumePath = path.join(resumesDir, 'pessoa_teste_cv_en.txt');
+    fs.writeFileSync(enResumePath, 'Pessoa Teste - Senior Software Engineer (English resume)', 'utf8');
+    repos.saveProfile({ resumeEnFilePath: enResumePath, resumeEnFileName: 'pessoa_teste_cv_en.txt' });
+    const fakeCpf = '111.222.333-96';
+    repos.savePersonalVault({ cpf: fakeCpf });
+
+    const { record: enJob } = repos.upsertJob({
+      externalId: 'local-en-form',
+      platform: 'lever',
+      title: 'Senior Software Engineer',
+      company: 'Empresa Ficticia Global',
+      location: 'Remote',
+      workMode: 'remote',
+      contractType: 'pj',
+      salaryText: null,
+      description:
+        'We are looking for an engineer with experience in TypeScript and Node.js. You will work with our team and you should have strong communication skills for this role.',
+      url: `${baseUrl}/en-form`,
+      applyUrl: `${baseUrl}/en-form`,
+      postedAt: new Date().toISOString(),
+      fingerprint: 'e2e-fp-en-form',
+      status: 'analyzed',
+      discardReason: null,
+      score: 90,
+      analysis: null,
+    });
+
+    const prep = await orch.prepareApplication(enJob.id, { headless: true });
+    expect(prep.needsIntervention).toBe(false);
+    expect(prep.application.status).toBe('awaiting_approval');
+    expect(prep.application.resumeLanguage).toBe('en');
+    expect(enFormBodies).toHaveLength(0);
+
+    // The CPF is recorded only as a fingerprint, never in clear
+    const stored = JSON.stringify(prep.application.filledFields);
+    expect(stored).not.toContain(fakeCpf);
+    expect(stored).toMatch(/\[dado protegido #[0-9a-f]{8}\]/);
+    expect(JSON.stringify(repos.listLogs(500))).not.toContain(fakeCpf);
+
+    const done = await orch.approveAndSubmitApplication(enJob.id, prep.application.approvalToken!, {
+      headless: true,
+    });
+    expect(done.application.status).toBe('confirmed');
+    expect(enFormBodies).toHaveLength(1);
+    // The real form received the English file and the real CPF value
+    expect(enFormBodies[0]).toContain('pessoa_teste_cv_en.txt');
+    expect(enFormBodies[0]).toContain(fakeCpf);
+    expect(JSON.stringify(repos.getApplicationByJobId(enJob.id))).not.toContain(fakeCpf);
+  }, 45000);
+
+  it('resumes after sensitive document intervention (saveToMemory=true): form receives REAL CPF from DPAPI vault (never [dado protegido]) and never re-prompts', async () => {
+    docFormPayloads.length = 0;
+    // Start with empty CPF in vault
+    repos.savePersonalVault({ cpf: '' });
+    repos.saveSettings({ operationMode: 'assisted' });
+
+    const { record: docJob1 } = repos.upsertJob({
+      externalId: 'local-doc-vault-1',
+      platform: 'greenhouse',
+      title: 'Engenheiro Backend Pleno',
+      company: 'VaultResume Corp',
+      location: 'Remoto',
+      workMode: 'remote',
+      contractType: 'clt',
+      salaryText: null,
+      description: 'TypeScript e Node.js',
+      url: `${baseUrl}/doc-vault-form`,
+      applyUrl: `${baseUrl}/doc-vault-form`,
+      postedAt: new Date().toISOString(),
+      fingerprint: 'e2e-fp-doc-vault-1',
+      status: 'analyzed',
+      discardReason: null,
+      score: 91,
+      analysis: null,
+    });
+
+    // 1. First prepare escalates missing CPF
+    const p1 = await orch.prepareApplication(docJob1.id, { headless: true });
+    expect(p1.needsIntervention).toBe(true);
+    const pendingCpf = repos.listInterventions('pending').find((i) => i.jobId === docJob1.id);
+    expect(pendingCpf).toBeTruthy();
+
+    // 2. User answers with real CPF and authorizes saving to DPAPI vault (saveToMemory = true)
+    const realCpf = '529.982.247-25';
+    const resolved = repos.resolveIntervention(pendingCpf!.id, realCpf, true);
+    expect(resolved?.userAnswer).toBe('[dado protegido — salvo no cofre local]');
+    expect(repos.getPersonalVault().cpf).toBe(realCpf);
+
+    // 3. Resume preparation: must NOT re-escalate and must NOT type '[dado protegido]'
+    const p2 = await orch.prepareApplication(docJob1.id, { headless: true });
+    expect(p2.needsIntervention).toBe(false);
+    expect(p2.application.status).toBe('awaiting_approval');
+    expect(repos.listInterventions('pending').filter((i) => i.jobId === docJob1.id)).toHaveLength(0);
+    expect(JSON.stringify(p2.application.filledFields)).not.toContain(realCpf);
+
+    // 4. Approve and submit -> server MUST receive the exact real CPF (never '[dado protegido]')
+    const done = await orch.approveAndSubmitApplication(docJob1.id, p2.application.approvalToken!, {
+      headless: true,
+    });
+    expect(done.application.status).toBe('confirmed');
+    expect(docFormPayloads).toHaveLength(1);
+    expect(docFormPayloads[0].cpf).toBe(realCpf);
+    expect(docFormPayloads[0].cpf).not.toContain('dado protegido');
+
+    // 5. Second job reuses CPF directly from DPAPI vault with zero intervention
+    const { record: docJob2 } = repos.upsertJob({
+      externalId: 'local-doc-vault-2',
+      platform: 'greenhouse',
+      title: 'Engenheiro Backend Pleno II',
+      company: 'VaultReuse Corp',
+      location: 'Remoto',
+      workMode: 'remote',
+      contractType: 'clt',
+      salaryText: null,
+      description: 'TypeScript',
+      url: `${baseUrl}/doc-vault-form`,
+      applyUrl: `${baseUrl}/doc-vault-form`,
+      postedAt: new Date().toISOString(),
+      fingerprint: 'e2e-fp-doc-vault-2',
+      status: 'analyzed',
+      discardReason: null,
+      score: 91,
+      analysis: null,
+    });
+    const p3 = await orch.prepareApplication(docJob2.id, { headless: true });
+    expect(p3.needsIntervention).toBe(false);
+    expect(p3.application.status).toBe('awaiting_approval');
+    const done2 = await orch.approveAndSubmitApplication(docJob2.id, p3.application.approvalToken!, {
+      headless: true,
+    });
+    expect(done2.application.status).toBe('confirmed');
+    expect(docFormPayloads).toHaveLength(2);
+    expect(docFormPayloads[1].cpf).toBe(realCpf);
+  }, 60000);
+
+  it('resumes after one-time sensitive intervention (saveToMemory=false) across app restart, submits REAL RG, preserves common pcdInfo, and purges ephemeral secret after completion', async () => {
+    docFormPayloads.length = 0;
+    repos.savePersonalVault({ rg: '', pcdInfo: 'Não sou PcD' });
+    repos.saveSettings({ operationMode: 'assisted' });
+
+    const { record: oneTimeJob } = repos.upsertJob({
+      externalId: 'local-doc-onetime-1',
+      platform: 'lever',
+      title: 'Desenvolvedor Full Stack',
+      company: 'OneTimeDoc Corp',
+      location: 'Remoto',
+      workMode: 'remote',
+      contractType: 'clt',
+      salaryText: null,
+      description: 'Node.js e React',
+      url: `${baseUrl}/doc-onetime-form`,
+      applyUrl: `${baseUrl}/doc-onetime-form`,
+      postedAt: new Date().toISOString(),
+      fingerprint: 'e2e-fp-doc-onetime-1',
+      status: 'analyzed',
+      discardReason: null,
+      score: 90,
+      analysis: null,
+    });
+
+    // 1. Escalates RG (not in vault); pcdInfo ("Não sou PcD") is filled without escalating
+    const step1 = await orch.prepareApplication(oneTimeJob.id, { headless: true });
+    expect(step1.needsIntervention).toBe(true);
+    const pendingRg = repos.listInterventions('pending').find((i) => i.jobId === oneTimeJob.id);
+    expect(pendingRg).toBeTruthy();
+    expect(pendingRg!.question.toLowerCase()).toContain('rg');
+
+    // 2. User supplies RG with saveToMemory = false (one-time use ONLY)
+    const realRg = '44.555.666-7';
+    const resolvedRg = repos.resolveIntervention(pendingRg!.id, realRg, false);
+    expect(resolvedRg?.userAnswer).toBe('[dado protegido — uso único nesta candidatura]');
+    expect(repos.getPersonalVault().rg).toBe('');
+    expect(repos.countEphemeralSecretsForJob(oneTimeJob.id)).toBe(1);
+
+    // Raw DB must never hold plaintext RG
+    const rawInt = db.get<{ user_answer: string }>('SELECT user_answer FROM interventions WHERE id = ?', [
+      pendingRg!.id,
+    ]);
+    expect(rawInt?.user_answer).not.toContain(realRg);
+    const rawEph = db.get<{ encrypted_value: string }>(
+      'SELECT encrypted_value FROM intervention_ephemeral_secrets WHERE intervention_id = ?',
+      [pendingRg!.id]
+    );
+    expect(rawEph?.encrypted_value).toBeTruthy();
+    expect(rawEph?.encrypted_value).not.toContain(realRg);
+
+    // 3. Simulate FULL APP RESTART during the application (close SQLite & re-instantiate everything)
+    await orch.stopAndDrain(3000);
+    db.close();
+    db = new SqliteDatabase(dbPath);
+    await db.open();
+    repos = new AppRepositories(db, new SecretStore(tmpDir, false));
+    groq = new GroqManager(repos);
+    orch = new JobAgentOrchestrator(repos, groq, tmpDir);
+
+    // 4. Resume after restart -> must NOT ask for RG again and must prepare cleanly
+    const step2 = await orch.prepareApplication(oneTimeJob.id, { headless: true });
+    expect(step2.needsIntervention).toBe(false);
+    expect(step2.application.status).toBe('awaiting_approval');
+    expect(repos.listInterventions('pending').filter((i) => i.jobId === oneTimeJob.id)).toHaveLength(0);
+    // Common pcdInfo ("Não sou PcD") is NOT hidden indiscriminately in filledFields
+    const pcdEntry = Object.entries(step2.application.filledFields).find(([k]) =>
+      k.toLowerCase().includes('pcd')
+    );
+    expect(pcdEntry?.[1]).toBe('Não sou PcD');
+    // RG remains masked in filledFields
+    expect(JSON.stringify(step2.application.filledFields)).not.toContain(realRg);
+
+    // 5. Approve & submit -> HTTP server MUST receive exact REAL RG and real pcdInfo
+    const done = await orch.approveAndSubmitApplication(
+      oneTimeJob.id,
+      step2.application.approvalToken!,
+      { headless: true }
+    );
+    expect(done.application.status).toBe('confirmed');
+    expect(docFormPayloads).toHaveLength(1);
+    expect(docFormPayloads[0].rg).toBe(realRg);
+    expect(docFormPayloads[0].rg).not.toContain('dado protegido');
+    expect(docFormPayloads[0].pcd).toBe('Não sou PcD');
+
+    // 6. After completion, one-time encrypted secret is PERMANENTLY DELETED and vault still has no RG
+    expect(repos.countEphemeralSecretsForJob(oneTimeJob.id)).toBe(0);
+    expect(repos.getPersonalVault().rg).toBe('');
+    expect(repos.listQaMemory().some((q) => q.answer.includes(realRg))).toBe(false);
+  }, 60000);
 });

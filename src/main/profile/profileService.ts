@@ -221,6 +221,77 @@ export class ProfileService {
   }
 
   /**
+   * Imports the ENGLISH resume, kept side by side with the Portuguese one. It is attached to
+   * English-language jobs only and does not overwrite the profile sections (the PT resume and
+   * manual edits remain the source of truth for the structured profile).
+   */
+  async importEnglishResumeFile(sourceFilePath: string): Promise<{
+    profile: ProfessionalProfile;
+    extractedChars: number;
+  }> {
+    const parsed = await extractResumeText(sourceFilePath);
+    if (parsed.charCount < 30) {
+      throw new Error(
+        'Não foi possível extrair texto suficiente do arquivo (verifique se o PDF não é apenas imagem escaneada).'
+      );
+    }
+    const resumeDir = path.join(this.storageDir, 'resumes');
+    fs.mkdirSync(resumeDir, { recursive: true });
+    const safeName = parsed.fileName.replace(/[^a-zA-Z0-9._-]/g, '_');
+    const localCopyPath = path.join(resumeDir, `${Date.now()}_en_${safeName}`);
+    fs.copyFileSync(sourceFilePath, localCopyPath);
+
+    const previous = this.repos.getProfile().resumeEnFilePath;
+    const updated = this.repos.saveProfile({
+      resumeEnFilePath: localCopyPath,
+      resumeEnFileName: parsed.fileName,
+      resumeEnRawText: parsed.rawText,
+    });
+    this.removeManagedFile(previous, localCopyPath);
+    this.repos.addLog(
+      'info',
+      'profile',
+      `Currículo em inglês "${parsed.fileName}" importado localmente (${parsed.charCount} caracteres). Será usado em vagas em inglês.`
+    );
+    return { profile: updated, extractedChars: parsed.charCount };
+  }
+
+  removeEnglishResume(): ProfessionalProfile {
+    const previous = this.repos.getProfile().resumeEnFilePath;
+    const updated = this.repos.saveProfile({
+      resumeEnFilePath: null,
+      resumeEnFileName: null,
+      resumeEnRawText: '',
+    });
+    this.removeManagedFile(previous, null);
+    this.repos.addLog('info', 'profile', 'Currículo em inglês removido. Vagas em inglês usarão o currículo em português.');
+    return updated;
+  }
+
+  /** Saves the private detailed profile (knowledge base). Never attached to applications. */
+  saveDetailedProfile(detailedProfile: string): ProfessionalProfile {
+    const updated = this.repos.saveProfile({ detailedProfile: detailedProfile.trim() });
+    this.repos.addLog(
+      'info',
+      'profile',
+      `Perfil detalhado salvo (${updated.detailedProfile.length} caracteres). Usado só como base de consulta; nunca é enviado como currículo.`
+    );
+    return updated;
+  }
+
+  private removeManagedFile(filePath: string | null | undefined, keep: string | null): void {
+    if (!filePath || filePath === keep) return;
+    const resumeDir = path.resolve(path.join(this.storageDir, 'resumes'));
+    const resolved = path.resolve(filePath);
+    if (!resolved.startsWith(resumeDir + path.sep)) return;
+    try {
+      fs.rmSync(resolved, { force: true });
+    } catch {
+      // best effort: a leftover private copy is harmless
+    }
+  }
+
+  /**
    * Re-reads the stored resume text with the local section parser (zero tokens) and merges it.
    */
   reprocessStoredResume(): ResumeProcessingResult {

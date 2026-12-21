@@ -1,11 +1,23 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
 import type { JobRecord, ProfessionalProfile } from '../../shared/types';
-import { wrapUntrustedData } from '../../shared/security';
+import {
+  isProtectedPlaceholder,
+  isSensitivePersonalFieldLabel,
+  matchVaultField,
+  wrapUntrustedData,
+} from '../../shared/security';
+export { matchVaultField };
 import type { AppRepositories } from '../db/repositories';
 import type { GroqManager } from '../groq/manager';
 import { parseLooseJsonObject, ProfileService } from '../profile/profileService';
+import { estimateTokens, selectRelevantProfileSnippets } from '../profile/knowledgeBase';
+
+function sha256(text: string): string {
+  return crypto.createHash('sha256').update(text).digest('hex');
+}
 
 const SafeAnswerSchema = z.object({
   confident: z.boolean(),
@@ -31,11 +43,20 @@ export class ApplicationContentGenerator {
     }
 
     const compactProfile = this.profileService.buildCompactProfileContext(profile);
+    const snippets = selectRelevantProfileSnippets(
+      profile.detailedProfile,
+      `${job.title}\n${job.description.slice(0, 2500)}`,
+      900
+    );
     const { wrapped } = wrapUntrustedData(
       'JOB_FOR_COVER_LETTER',
       `${job.title} @ ${job.company}\n${job.description}`,
       4000
     );
+    const cacheKey = `cover:v1:${job.fingerprint}`;
+    const scopeHash = sha256(`${profile.fullName}\n${compactProfile}\n${snippets}\n${job.description}`);
+    const cached = this.repos.getAiCache<string>(cacheKey, scopeHash);
+    if (typeof cached === 'string' && cached.trim()) return cached;
 
     try {
       const res = await this.groq.complete({
@@ -52,11 +73,17 @@ export class ApplicationContentGenerator {
           },
           {
             role: 'user',
-            content: `CANDIDATO:\n${profile.fullName}\n${compactProfile}\n\nVAGA:\n${wrapped}`,
+            content: `CANDIDATO:\n${profile.fullName}\n${compactProfile}${
+              snippets ? `\n\nFATOS ADICIONAIS DO CANDIDATO (perfil detalhado):\n${snippets}` : ''
+            }\n\nVAGA:\n${wrapped}`,
           },
         ],
       });
-      return res.content.trim();
+      const letter = res.content.trim();
+      if (letter) {
+        this.repos.setAiCache(cacheKey, 'cover_letter', scopeHash, letter, estimateTokens(compactProfile + wrapped + letter));
+      }
+      return letter;
     } catch {
       return this.buildDeterministicCoverLetter(job, profile);
     }
@@ -138,8 +165,17 @@ export class ApplicationContentGenerator {
     question: string,
     profile: ProfessionalProfile,
     job: JobRecord
-  ): Promise<{ answer: string; source: 'profile' | 'memory' | 'ai' } | null> {
+  ): Promise<{ answer: string; source: 'profile' | 'vault' | 'memory' | 'ai' } | null> {
     const qLower = question.toLowerCase();
+
+    // 0. Protected personal documents/address (local only: never sent to AI nor written to logs)
+    const vaultKey = matchVaultField(qLower);
+    if (vaultKey) {
+      const value = this.repos.getPersonalVault()[vaultKey];
+      if (value && value.trim() && !isProtectedPlaceholder(value)) {
+        return { answer: value.trim(), source: 'vault' };
+      }
+    }
 
     // 1. Deterministic profile matching (zero tokens)
     if (/(nome completo|full name|seu nome|first name|nome$)/i.test(qLower) && profile.fullName) {
@@ -178,7 +214,7 @@ export class ApplicationContentGenerator {
 
     // 2. Persisted Q&A memory lookup (zero tokens)
     const memoryHit = this.repos.findMatchingQaAnswer(question);
-    if (memoryHit) {
+    if (memoryHit && !isProtectedPlaceholder(memoryHit.answer)) {
       return { answer: memoryHit.answer, source: 'memory' };
     }
 
@@ -187,40 +223,86 @@ export class ApplicationContentGenerator {
       return null;
     }
 
-    const compactProfile = this.profileService.buildCompactProfileContext(profile);
-    const { wrapped } = wrapUntrustedData('FORM_QUESTION', question, 1000);
+    // Questions about protected personal data never go to the AI, even when the vault is empty.
+    if (vaultKey || isSensitivePersonalFieldLabel(qLower)) {
+      return null;
+    }
 
-    try {
+    const compactProfile = this.profileService.buildCompactProfileContext(profile);
+    const snippets = selectRelevantProfileSnippets(profile.detailedProfile, question, 700);
+    const { wrapped } = wrapUntrustedData('FORM_QUESTION', question, 1000);
+    const cacheKey = `answer:v1:${sha256(normalizeForCache(question)).slice(0, 24)}:${sha256(job.company.toLowerCase()).slice(0, 8)}`;
+    const scopeHash = sha256(`${compactProfile}\n${snippets}`);
+    const cached = this.repos.getAiCache<{ answer: string }>(cacheKey, scopeHash);
+    if (cached?.answer) return { answer: cached.answer, source: 'ai' };
+
+    const messages = [
+      {
+        role: 'system' as const,
+        content: [
+          'Você preenche perguntas de formulários de candidatura com base ESTRITA no perfil real do candidato.',
+          'Se a pergunta pedir dado pessoal não existente no perfil (ex: CPF, RG, data de nascimento, declaração legal, opinião pessoal, informação ausente), retorne {"confident": false, "answer": "", "reason": "..."}.',
+          'NUNCA invente fatos. Responda no idioma da pergunta. Retorne JSON {"confident": boolean, "answer": string, "reason": string}.',
+        ].join('\n'),
+      },
+      {
+        role: 'user' as const,
+        content: `Vaga: ${job.title} @ ${job.company}\nPERFIL:\n${compactProfile}${
+          snippets ? `\nFATOS ADICIONAIS (perfil detalhado):\n${snippets}` : ''
+        }\n\nPERGUNTA:\n${wrapped}`,
+      },
+    ];
+
+    const ask = async (complexity: 'simple' | 'complex') => {
       const res = await this.groq.complete({
-        taskName: 'answer_form_question',
-        taskType: 'information_extraction',
-        complexity: 'simple',
+        taskName: complexity === 'simple' ? 'answer_form_question' : 'answer_form_question_escalated',
+        taskType: complexity === 'simple' ? 'information_extraction' : 'unknown_form_interpretation',
+        complexity,
         jsonMode: true,
         temperature: 0.1,
-        maxTokens: 300,
-        messages: [
-          {
-            role: 'system',
-            content: [
-              'Você preenche perguntas de formulários de candidatura com base ESTRITA no perfil real do candidato.',
-              'Se a pergunta pedir dado pessoal não existente no perfil (ex: CPF, RG, data de nascimento, declaração legal, opinião pessoal, informação ausente), retorne {"confident": false, "answer": "", "reason": "..."}.',
-              'NUNCA invente fatos. Retorne JSON {"confident": boolean, "answer": string, "reason": string}.',
-            ].join('\n'),
-          },
-          {
-            role: 'user',
-            content: `Vaga: ${job.title} @ ${job.company}\nPERFIL:\n${compactProfile}\n\nPERGUNTA:\n${wrapped}`,
-          },
-        ],
+        maxTokens: complexity === 'simple' ? 400 : 700,
+        messages,
       });
+      return SafeAnswerSchema.parse(parseLooseJsonObject(res.content));
+    };
 
-      const parsed = SafeAnswerSchema.parse(parseLooseJsonObject(res.content));
-      if (parsed.confident && parsed.answer.trim().length > 0) {
-        return { answer: parsed.answer.trim(), source: 'ai' };
+    try {
+      let parsed: z.infer<typeof SafeAnswerSchema> | null = null;
+      try {
+        parsed = await ask('simple');
+      } catch {
+        parsed = null;
+      }
+      // Open-ended questions the routine model could not answer get one try on the stronger model.
+      if ((!parsed || !parsed.confident) && isOpenEndedQuestion(question)) {
+        parsed = await ask('complex');
+      }
+      if (parsed?.confident && parsed.answer.trim().length > 0) {
+        const answer = parsed.answer.trim();
+        this.repos.setAiCache(cacheKey, 'form_answer', scopeHash, { answer }, estimateTokens(messages[1].content) + 120);
+        return { answer, source: 'ai' };
       }
       return null;
     } catch {
       return null;
     }
   }
+}
+
+function isOpenEndedQuestion(question: string): boolean {
+  return (
+    question.length > 90 ||
+    /(descreva|explique|conte|por que|porque|como voce|fale sobre|exemplo|describe|explain|why|tell us|how would|example)/i.test(
+      question
+    )
+  );
+}
+
+function normalizeForCache(text: string): string {
+  return text
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
 }

@@ -12,8 +12,18 @@ import type {
   OperationMode,
   PlatformId,
   ProfessionalProfile,
+  ResumeLanguage,
 } from '../../shared/types';
-import { isSafeHttpUrl } from '../../shared/security';
+import {
+  containsSensitivePersonalData,
+  isCommonNonSensitivePcdValue,
+  isProtectedPlaceholder,
+  isSafeHttpUrl,
+  isSensitivePersonalFieldLabel,
+  matchVaultField,
+  redactPersonalDocuments,
+} from '../../shared/security';
+import { detectJobLanguage } from '../jobs/languageDetector';
 import type { AppRepositories } from '../db/repositories';
 import { isManagedResumePath } from '../security/pathGuard';
 import { computeFormApprovalHash, computeProfileApprovalHash } from './approvalGuard';
@@ -281,12 +291,30 @@ export class PlaywrightApplicationAgent {
       tailoredResumePath,
     });
     this.repos.updateJobStatus(job.id, 'applying');
+    const jobLanguage = detectJobLanguage(job);
 
     const headless = params.headless ?? settings.headlessBrowser;
     const context = await this.launchPersistentContext(job.platform, headless);
     const page = context.pages()[0] || (await context.newPage());
     let submitClicked = false;
     const filledFields: Record<string, string> = { ...(existing?.filledFields ?? {}) };
+    // Protected documents (CPF, RG, CEP, address...) are typed into the form but never stored/logged in clear:
+    // we mask by field label, by formatted/unformatted document pattern, AND by exact/unformatted DPAPI vault variants.
+    const personalVault = this.repos.getPersonalVault();
+    const recordValue = (fieldLabel: string, value: string): string => {
+      const trimmed = value.trim();
+      if (!trimmed) return value;
+      if (matchVaultField(fieldLabel) === 'pcdInfo' && isCommonNonSensitivePcdValue(trimmed)) {
+        return redactPersonalDocuments(value, personalVault);
+      }
+      if (
+        isSensitivePersonalFieldLabel(fieldLabel) ||
+        containsSensitivePersonalData(trimmed, personalVault)
+      ) {
+        return `[dado protegido #${crypto.createHash('sha256').update(trimmed).digest('hex').slice(0, 8)}]`;
+      }
+      return redactPersonalDocuments(value, personalVault);
+    };
 
     try {
       await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
@@ -312,11 +340,15 @@ export class PlaywrightApplicationAgent {
               question: blocker.question,
             });
 
-            if (resolvedConsent?.userAnswer) {
+            const resolvedConsentAnswer = resolvedConsent
+              ? this.repos.getResolvedInterventionValue(resolvedConsent)
+              : null;
+
+            if (resolvedConsentAnswer) {
               const consentField = inspection.fields.find(
                 (f) => f.isSensitiveLegal && f.required
               );
-              if (NEGATIVE_REGEX.test(resolvedConsent.userAnswer.trim())) {
+              if (NEGATIVE_REGEX.test(resolvedConsentAnswer.trim())) {
                 const evidence = await this.captureEvidence(
                   page,
                   job.id,
@@ -338,11 +370,11 @@ export class PlaywrightApplicationAgent {
                 const applied = await this.applyFieldInteraction(
                   page,
                   consentField,
-                  resolvedConsent.userAnswer.trim()
+                  resolvedConsentAnswer.trim()
                 );
                 if (applied) {
                   filledFields[consentField.label || consentField.name || 'consentimento'] =
-                    resolvedConsent.userAnswer.trim();
+                    recordValue(consentField.label || consentField.name || 'consentimento', resolvedConsentAnswer.trim());
                 }
               }
               // Continue filling the remaining fields on this step without recreating the intervention
@@ -408,8 +440,11 @@ export class PlaywrightApplicationAgent {
               fieldSelector: field.logicalKey,
               question: field.label || field.name,
             });
-            if (resolvedConsent?.userAnswer) {
-              if (NEGATIVE_REGEX.test(resolvedConsent.userAnswer.trim())) {
+            const resolvedConsentAnswer = resolvedConsent
+              ? this.repos.getResolvedInterventionValue(resolvedConsent)
+              : null;
+            if (resolvedConsentAnswer) {
+              if (NEGATIVE_REGEX.test(resolvedConsentAnswer.trim())) {
                 if (field.required) {
                   const evidence = await this.captureEvidence(
                     page,
@@ -430,9 +465,12 @@ export class PlaywrightApplicationAgent {
                 }
                 continue;
               }
-              const ok = await this.applyFieldInteraction(page, field, resolvedConsent.userAnswer.trim());
+              const ok = await this.applyFieldInteraction(page, field, resolvedConsentAnswer.trim());
               if (ok) {
-                filledFields[fieldKey || 'consentimento'] = resolvedConsent.userAnswer.trim();
+                filledFields[fieldKey || 'consentimento'] = recordValue(
+                  fieldKey || 'consentimento',
+                  resolvedConsentAnswer.trim()
+                );
               } else if (field.required) {
                 unresolvedRequired.push(field);
               }
@@ -443,9 +481,13 @@ export class PlaywrightApplicationAgent {
           }
 
           if (field.type === 'file') {
-            const resumeToAttach = this.selectVerifiedResumePath(profile, tailoredResumePath);
+            const resumeToAttach = this.selectVerifiedResumePath(profile, tailoredResumePath, jobLanguage);
             if (resumeToAttach) {
               await page.locator(field.selector).first().setInputFiles(resumeToAttach);
+              this.repos.setApplicationResumeLanguage(
+                appRecord.id,
+                resumeToAttach === profile.resumeEnFilePath ? 'en' : 'pt'
+              );
               filledFields[fieldKey || 'curriculo'] = path.basename(resumeToAttach);
               stepMappings[field.logicalKey] = 'file:resume';
             } else if (field.required) {
@@ -474,7 +516,7 @@ export class PlaywrightApplicationAgent {
 
           if (field.type === 'radio') {
             if (field.value && field.value.trim().length > 0) {
-              filledFields[fieldKey] = field.value;
+              filledFields[fieldKey] = recordValue(fieldKey, field.value);
               continue;
             }
             const resolved = await this.resolveFieldValue(
@@ -490,7 +532,7 @@ export class PlaywrightApplicationAgent {
             }
             const applied = await this.applyFieldInteraction(page, field, resolved);
             if (applied) {
-              filledFields[fieldKey] = resolved;
+              filledFields[fieldKey] = recordValue(fieldKey, resolved);
               stepMappings[field.logicalKey] = fieldKey;
             } else if (field.required) {
               unresolvedRequired.push(field);
@@ -499,7 +541,7 @@ export class PlaywrightApplicationAgent {
           }
 
           if (field.value && field.value.trim().length > 0 && field.tag !== 'select') {
-            filledFields[fieldKey] = field.value;
+            filledFields[fieldKey] = recordValue(fieldKey, field.value);
             continue;
           }
 
@@ -518,7 +560,7 @@ export class PlaywrightApplicationAgent {
 
           const applied = await this.applyFieldInteraction(page, field, resolved);
           if (applied) {
-            filledFields[fieldKey] = resolved;
+            filledFields[fieldKey] = recordValue(fieldKey, resolved);
             stepMappings[field.logicalKey] = fieldKey;
           } else if (field.required) {
             unresolvedRequired.push(field);
@@ -868,8 +910,19 @@ export class PlaywrightApplicationAgent {
    */
   private selectVerifiedResumePath(
     profile: ProfessionalProfile,
-    tailoredResumePath: string
+    tailoredResumePath: string,
+    language: ResumeLanguage = 'pt'
   ): string | null {
+    if (language === 'en' && profile.resumeEnFilePath) {
+      if (isManagedResumePath(profile.resumeEnFilePath, this.storageDir) && fs.existsSync(profile.resumeEnFilePath)) {
+        return profile.resumeEnFilePath;
+      }
+      this.repos.addLog(
+        'warn',
+        'security',
+        'Currículo em inglês fora do diretório gerenciado ou ausente; usando o currículo em português.'
+      );
+    }
     if (profile.resumeFilePath) {
       if (isManagedResumePath(profile.resumeFilePath, this.storageDir)) {
         return profile.resumeFilePath;
@@ -892,6 +945,11 @@ export class PlaywrightApplicationAgent {
     field: InspectedField,
     value: string
   ): Promise<boolean> {
+    // Hard safety guard: NEVER type redaction/protection markers into external application forms
+    if (!value || !value.trim() || isProtectedPlaceholder(value)) {
+      return false;
+    }
+
     if (field.type === 'checkbox') {
       if (AFFIRMATIVE_REGEX.test(value.trim())) {
         await page.locator(field.selector).first().check({ timeout: 10000 });
@@ -988,17 +1046,22 @@ export class PlaywrightApplicationAgent {
       fieldSelector: field.logicalKey,
       question: field.label || field.name,
     });
-    if (jobResolved?.userAnswer?.trim()) {
-      return jobResolved.userAnswer.trim();
+    const resolvedVal = jobResolved
+      ? this.repos.getResolvedInterventionValue(jobResolved, matchVaultField(field.label || field.name))
+      : null;
+    if (resolvedVal && !isProtectedPlaceholder(resolvedVal)) {
+      return resolvedVal;
     }
 
     if (field.label.trim()) {
       const qaHit = this.repos.findMatchingQaAnswer(field.label.trim());
-      if (qaHit?.answer?.trim()) return qaHit.answer.trim();
+      if (qaHit?.answer?.trim() && !isProtectedPlaceholder(qaHit.answer)) return qaHit.answer.trim();
     }
     if (field.name.trim()) {
       const qaByName = this.repos.findMatchingQaAnswer(field.name.trim());
-      if (qaByName?.answer?.trim()) return qaByName.answer.trim();
+      if (qaByName?.answer?.trim() && !isProtectedPlaceholder(qaByName.answer)) {
+        return qaByName.answer.trim();
+      }
     }
 
     return null;
@@ -1011,16 +1074,22 @@ export class PlaywrightApplicationAgent {
     coverLetter: string,
     hintedLabel?: string
   ): Promise<string | null> {
-    // 0. Check job-specific resolved intervention first (handles saveToMemory = false cleanly)
+    const descriptor = `${hintedLabel ?? ''} ${field.label} ${field.name} ${field.placeholder}`.trim();
+    const fieldVaultKey = matchVaultField(field.label || field.name || descriptor);
+
+    // 0. Check job-specific resolved intervention first (retrieves real value from encrypted
+    //    one-time secret or DPAPI personal_vault — NEVER returns `[dado protegido]` placeholders)
     const jobResolved = this.repos.findResolvedIntervention(job.id, 'unknown_question', {
       fieldSelector: field.logicalKey,
       question: field.label || field.name,
     });
-    if (jobResolved?.userAnswer?.trim()) {
-      return jobResolved.userAnswer.trim();
+    if (jobResolved) {
+      const realValue = this.repos.getResolvedInterventionValue(jobResolved, fieldVaultKey);
+      if (realValue && !isProtectedPlaceholder(realValue)) {
+        return realValue;
+      }
     }
 
-    const descriptor = `${hintedLabel ?? ''} ${field.label} ${field.name} ${field.placeholder}`.trim();
     if (
       /(carta de apresenta[çc][ãa]o|cover letter|sobre voc[êe]|mensagem ao recrutador|por que deseja)/i.test(
         descriptor
@@ -1037,11 +1106,11 @@ export class PlaywrightApplicationAgent {
         profile,
         job
       );
-      if (byLabel?.answer) return byLabel.answer;
+      if (byLabel?.answer && !isProtectedPlaceholder(byLabel.answer)) return byLabel.answer;
     }
 
     const resolved = await this.contentGenerator.answerCustomQuestion(descriptor, profile, job);
-    return resolved?.answer ?? null;
+    return resolved?.answer && !isProtectedPlaceholder(resolved.answer) ? resolved.answer : null;
   }
 
   private async captureEvidence(

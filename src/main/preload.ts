@@ -2,8 +2,15 @@ import { contextBridge, ipcRenderer } from 'electron';
 import { IPC_CHANNELS } from '../shared/ipc';
 import type {
   ActivityLogRecord,
+  AgentChatMessage,
+  AgentRule,
   AgentRuntimeStatus,
+  ApplicationOutcome,
   ApplicationRecord,
+  DashboardFilter,
+  EmailMonitorConfig,
+  EmailMonitorEvent,
+  PersonalVaultData,
   AppSettings,
   BatchGroqKeyItemInput,
   BatchGroqKeyResult,
@@ -30,7 +37,7 @@ import type {
 } from '../shared/types';
 
 export interface BuscaVagasBridge {
-  getDashboard: () => Promise<DashboardMetrics>;
+  getDashboard: (filter?: DashboardFilter) => Promise<DashboardMetrics>;
   getAgentStatus: () => Promise<AgentRuntimeStatus>;
   startAgent: () => Promise<AgentRuntimeStatus>;
   pauseAgent: () => Promise<AgentRuntimeStatus>;
@@ -68,6 +75,18 @@ export interface BuscaVagasBridge {
     modelUsed: string;
     report: ResumeImportReport;
   }>;
+  importResumeEnDialog: () => Promise<{ cancelled: boolean; profile?: ProfessionalProfile; extractedChars?: number }>;
+  removeResumeEn: () => Promise<ProfessionalProfile>;
+  saveDetailedProfile: (detailedProfile: string) => Promise<ProfessionalProfile>;
+  getPersonalVault: () => Promise<PersonalVaultData>;
+  savePersonalVault: (patch: Partial<PersonalVaultData>) => Promise<PersonalVaultData>;
+
+  listChat: () => Promise<AgentChatMessage[]>;
+  sendChat: (text: string) => Promise<AgentChatMessage[]>;
+  listRules: () => Promise<AgentRule[]>;
+  toggleRule: (id: string, active: boolean) => Promise<AgentRule[]>;
+  deleteRule: (id: string) => Promise<AgentRule[]>;
+  setApplicationOutcome: (applicationId: string, outcome: ApplicationOutcome) => Promise<ApplicationRecord | null>;
 
   listQaMemory: () => Promise<QaMemoryItem[]>;
   saveQaMemory: (input: {
@@ -154,6 +173,25 @@ export interface BuscaVagasBridge {
     maxResultsPerRun: number;
     authToken?: string;
   }) => Promise<PlatformConfig>;
+  getEmailConfig: () => Promise<EmailMonitorConfig>;
+  saveEmailConfig: (input: {
+    enabled: boolean;
+    provider: 'gmail' | 'outlook' | 'custom';
+    host: string;
+    port: number;
+    username: string;
+    password?: string;
+    folder: string;
+  }) => Promise<EmailMonitorConfig>;
+  testEmailConnection: () => Promise<{ ok: boolean; message: string }>;
+  syncEmailsNow: () => Promise<{
+    checked: number;
+    matched: number;
+    updated: number;
+    events: EmailMonitorEvent[];
+    error: string | null;
+  }>;
+  listEmailEvents: () => Promise<EmailMonitorEvent[]>;
   listLogs: () => Promise<ActivityLogRecord[]>;
   listTasks: () => Promise<TaskRecord[]>;
   exportUserData: () => Promise<{ cancelled: boolean; filePath?: string }>;
@@ -162,10 +200,11 @@ export interface BuscaVagasBridge {
   onAgentStatus: (cb: (status: AgentRuntimeStatus) => void) => () => void;
   onActivityLog: (cb: (log: ActivityLogRecord) => void) => () => void;
   onDataUpdated: (cb: () => void) => () => void;
+  onNavigate: (cb: (tab: string) => void) => () => void;
 }
 
 const api: BuscaVagasBridge = {
-  getDashboard: () => ipcRenderer.invoke(IPC_CHANNELS.DASHBOARD_GET),
+  getDashboard: (filter) => ipcRenderer.invoke(IPC_CHANNELS.DASHBOARD_GET, filter),
   getAgentStatus: () => ipcRenderer.invoke(IPC_CHANNELS.AGENT_STATUS),
   startAgent: () => ipcRenderer.invoke(IPC_CHANNELS.AGENT_START),
   pauseAgent: () => ipcRenderer.invoke(IPC_CHANNELS.AGENT_PAUSE),
@@ -185,6 +224,20 @@ const api: BuscaVagasBridge = {
   importResumeDialog: () => ipcRenderer.invoke(IPC_CHANNELS.PROFILE_IMPORT_RESUME_DIALOG),
   parseProfileWithAi: () => ipcRenderer.invoke(IPC_CHANNELS.PROFILE_PARSE_WITH_AI),
   reprocessResume: () => ipcRenderer.invoke(IPC_CHANNELS.PROFILE_REPROCESS_RESUME),
+  importResumeEnDialog: () => ipcRenderer.invoke(IPC_CHANNELS.PROFILE_IMPORT_RESUME_EN_DIALOG),
+  removeResumeEn: () => ipcRenderer.invoke(IPC_CHANNELS.PROFILE_REMOVE_RESUME_EN),
+  saveDetailedProfile: (detailedProfile) =>
+    ipcRenderer.invoke(IPC_CHANNELS.PROFILE_SAVE_DETAILED, { detailedProfile }),
+  getPersonalVault: () => ipcRenderer.invoke(IPC_CHANNELS.VAULT_GET),
+  savePersonalVault: (patch) => ipcRenderer.invoke(IPC_CHANNELS.VAULT_SAVE, patch),
+
+  listChat: () => ipcRenderer.invoke(IPC_CHANNELS.CHAT_LIST),
+  sendChat: (text) => ipcRenderer.invoke(IPC_CHANNELS.CHAT_SEND, { text }),
+  listRules: () => ipcRenderer.invoke(IPC_CHANNELS.RULES_LIST),
+  toggleRule: (id, active) => ipcRenderer.invoke(IPC_CHANNELS.RULES_TOGGLE, { id, active }),
+  deleteRule: (id) => ipcRenderer.invoke(IPC_CHANNELS.RULES_DELETE, id),
+  setApplicationOutcome: (applicationId, outcome) =>
+    ipcRenderer.invoke(IPC_CHANNELS.APPLICATIONS_SET_OUTCOME, { applicationId, outcome }),
 
   listQaMemory: () => ipcRenderer.invoke(IPC_CHANNELS.QA_LIST),
   saveQaMemory: (input) => ipcRenderer.invoke(IPC_CHANNELS.QA_SAVE, input),
@@ -224,6 +277,11 @@ const api: BuscaVagasBridge = {
   saveSettings: (patch) => ipcRenderer.invoke(IPC_CHANNELS.SETTINGS_SAVE, patch),
   listPlatforms: () => ipcRenderer.invoke(IPC_CHANNELS.PLATFORMS_LIST),
   savePlatform: (input) => ipcRenderer.invoke(IPC_CHANNELS.PLATFORMS_SAVE, input),
+  getEmailConfig: () => ipcRenderer.invoke(IPC_CHANNELS.EMAIL_CONFIG_GET),
+  saveEmailConfig: (input) => ipcRenderer.invoke(IPC_CHANNELS.EMAIL_CONFIG_SAVE, input),
+  testEmailConnection: () => ipcRenderer.invoke(IPC_CHANNELS.EMAIL_TEST_CONNECTION),
+  syncEmailsNow: () => ipcRenderer.invoke(IPC_CHANNELS.EMAIL_SYNC_NOW),
+  listEmailEvents: () => ipcRenderer.invoke(IPC_CHANNELS.EMAIL_EVENTS_LIST),
   listLogs: () => ipcRenderer.invoke(IPC_CHANNELS.LOGS_LIST),
   listTasks: () => ipcRenderer.invoke(IPC_CHANNELS.TASKS_LIST),
   exportUserData: () => ipcRenderer.invoke(IPC_CHANNELS.DATA_EXPORT),
@@ -243,6 +301,11 @@ const api: BuscaVagasBridge = {
     const listener = () => cb();
     ipcRenderer.on(IPC_CHANNELS.EVENT_DATA_UPDATED, listener);
     return () => ipcRenderer.removeListener(IPC_CHANNELS.EVENT_DATA_UPDATED, listener);
+  },
+  onNavigate: (cb) => {
+    const listener = (_: unknown, tab: string) => cb(String(tab));
+    ipcRenderer.on(IPC_CHANNELS.EVENT_NAVIGATE, listener);
+    return () => ipcRenderer.removeListener(IPC_CHANNELS.EVENT_NAVIGATE, listener);
   },
 };
 

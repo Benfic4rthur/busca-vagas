@@ -1,4 +1,6 @@
+import crypto from 'node:crypto';
 import { z } from 'zod';
+import { estimateTokens, selectRelevantProfileSnippets } from '../profile/knowledgeBase';
 import type { CompatibilityAnalysis, JobRecord, ProfessionalProfile } from '../../shared/types';
 import { wrapUntrustedData } from '../../shared/security';
 import type { AppRepositories } from '../db/repositories';
@@ -24,8 +26,29 @@ export class CompatibilityAnalyzer {
     private readonly profileService: ProfileService
   ) {}
 
+  /**
+   * Token-economy order: persistent cache (same job text + same profile context = same answer)
+   * → relevant snippets of the detailed profile only → routine model → stronger model only if the
+   * routine answer is unusable.
+   */
   async analyzeJob(job: JobRecord, profile: ProfessionalProfile): Promise<CompatibilityAnalysis> {
     const compactProfile = this.profileService.buildCompactProfileContext(profile);
+    const snippets = selectRelevantProfileSnippets(
+      profile.detailedProfile,
+      `${job.title}\n${job.description.slice(0, 3000)}`,
+      1200
+    );
+    const jobHash = sha256(`${job.title}\n${job.company}\n${job.salaryText ?? ''}\n${job.description}`);
+    const cacheKey = `compat:${COMPAT_PROMPT_VERSION}:${job.fingerprint}:${jobHash.slice(0, 16)}`;
+    const scopeHash = sha256(`${compactProfile}\n${snippets}`);
+    const cached = this.repos.getAiCache<CompatibilityAnalysis>(cacheKey, scopeHash);
+    if (cached && typeof cached.score === 'number') {
+      this.repos.addLog('info', 'ai', `Análise de "${job.title}" reaproveitada do cache (0 tokens).`, {
+        platform: job.platform,
+      });
+      return { ...cached, analyzedAt: new Date().toISOString() };
+    }
+
     const rawJobText = [
       `Título: ${job.title}`,
       `Empresa: ${job.company}`,
@@ -60,28 +83,46 @@ export class CompatibilityAnalyzer {
     const userPrompt = [
       'PERFIL DO CANDIDATO:',
       compactProfile,
+      snippets ? `\nTRECHOS RELEVANTES DO PERFIL DETALHADO (fatos do próprio candidato):\n${snippets}` : null,
       '',
       'VAGA PARA ANÁLISE:',
       wrapped,
-    ].join('\n');
+    ]
+      .filter((l): l is string => l !== null)
+      .join('\n');
 
-    const res = await this.groq.complete({
+    const messages = [
+      { role: 'system' as const, content: systemPrompt },
+      { role: 'user' as const, content: userPrompt },
+    ];
+    let res = await this.groq.complete({
       taskName: 'analyze_job_compatibility',
       taskType: 'compatibility_classification',
       complexity: 'standard',
       jsonMode: true,
       temperature: 0.15,
       maxTokens: 1100,
-      messages: [
-        { role: 'system', content: systemPrompt },
-        { role: 'user', content: userPrompt },
-      ],
+      messages,
     });
 
-    const parsed = parseLooseJsonObject(res.content);
-    const validated = CompatibilityResponseSchema.parse(parsed);
+    let validated: z.infer<typeof CompatibilityResponseSchema>;
+    try {
+      validated = CompatibilityResponseSchema.parse(parseLooseJsonObject(res.content));
+    } catch {
+      // Escalate once to the stronger model only when the routine answer is unusable.
+      res = await this.groq.complete({
+        taskName: 'analyze_job_compatibility_escalated',
+        taskType: 'complex_reasoning',
+        complexity: 'complex',
+        jsonMode: true,
+        temperature: 0.1,
+        maxTokens: 1100,
+        messages,
+      });
+      validated = CompatibilityResponseSchema.parse(parseLooseJsonObject(res.content));
+    }
 
-    return {
+    const analysis: CompatibilityAnalysis = {
       score: Math.round(validated.score),
       summary: validated.summary,
       strengths: validated.strengths,
@@ -94,5 +135,19 @@ export class CompatibilityAnalyzer {
       modelUsed: res.modelUsed,
       analyzedAt: new Date().toISOString(),
     };
+    this.repos.setAiCache(
+      cacheKey,
+      'compatibility',
+      scopeHash,
+      analysis,
+      estimateTokens(systemPrompt + userPrompt) + estimateTokens(res.content)
+    );
+    return analysis;
   }
+}
+
+const COMPAT_PROMPT_VERSION = 'v2';
+
+function sha256(text: string): string {
+  return crypto.createHash('sha256').update(text).digest('hex');
 }

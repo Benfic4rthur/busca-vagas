@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import type { ProfessionalProfile } from '../../shared/types';
 import type { GroqManager } from '../groq/manager';
 import { parseLooseJsonObject } from '../profile/profileService';
@@ -15,15 +16,66 @@ const ROLE_EQUIVALENTS: Record<string, string[]> = {
   'qa': ['quality assurance', 'test automation engineer', 'sdet', 'analista de testes'],
 };
 
+export interface SearchTermCache {
+  getAiCache<T>(cacheKey: string, scopeHash: string): T | null;
+  setAiCache(cacheKey: string, kind: string, scopeHash: string, value: unknown, estimatedTokens?: number): void;
+}
+
+export const SEARCH_TERMS_CACHE_KEY = 'search_terms:v1';
+
+/** Hash of the profile fields that influence search terms (cache invalidates when they change). */
+export function searchTermsScopeHash(profile: ProfessionalProfile): string {
+  return crypto
+    .createHash('sha256')
+    .update(
+      JSON.stringify({
+        roles: profile.desiredRoles.map((r) => r.trim().toLowerCase()).sort(),
+        headline: profile.headline.trim().toLowerCase(),
+        firstRole: profile.experiences[0]?.role?.trim().toLowerCase() ?? '',
+        skills: profile.skills.slice(0, 8).map((s) => s.trim().toLowerCase()),
+      })
+    )
+    .digest('hex');
+}
+
 /**
  * Generates varied search terms and equivalent job titles combining deterministic
- * synonym tables with an optional fast/economical Groq call.
+ * synonym tables with an optional fast/economical Groq call. The AI expansion is cached
+ * persistently (keyed by the relevant profile fields) so it runs once per profile change,
+ * not once per search cycle.
  */
 export async function expandSearchTerms(
   profile: ProfessionalProfile,
-  groq?: GroqManager
+  groq?: GroqManager,
+  options?: { cache?: SearchTermCache; excludedTerms?: string[] }
 ): Promise<string[]> {
+  const excluded = (options?.excludedTerms ?? []).map((t) => t.trim().toLowerCase()).filter(Boolean);
+  const isExcluded = (term: string) => {
+    const lower = term.toLowerCase();
+    return excluded.some((ex) => lower.includes(ex));
+  };
+  const scopeHash = searchTermsScopeHash(profile);
+  const cached = options?.cache?.getAiCache<string[]>(SEARCH_TERMS_CACHE_KEY, scopeHash);
+  if (cached && Array.isArray(cached) && cached.length > 0) {
+    return cached.filter((t) => !isExcluded(t)).slice(0, 10);
+  }
+
+  const { terms, usedAi } = await expandSearchTermsUncached(profile, groq);
+  // Only AI-expanded results are cached: deterministic terms cost nothing, and caching them after
+  // a failed AI call would freeze a poorer list until the profile changes.
+  if (usedAi) {
+    options?.cache?.setAiCache(SEARCH_TERMS_CACHE_KEY, 'search_terms', scopeHash, terms, 330);
+  }
+  const filtered = terms.filter((t) => !isExcluded(t));
+  return filtered.length > 0 ? filtered : terms.slice(0, 1);
+}
+
+async function expandSearchTermsUncached(
+  profile: ProfessionalProfile,
+  groq?: GroqManager
+): Promise<{ terms: string[]; usedAi: boolean }> {
   const baseTerms = new Set<string>();
+  let usedAi = false;
 
   for (const role of profile.desiredRoles) {
     if (role.trim()) baseTerms.add(role.trim());
@@ -71,6 +123,7 @@ export async function expandSearchTerms(
       });
       const parsed = parseLooseJsonObject(res.content) as { terms?: unknown };
       if (Array.isArray(parsed.terms)) {
+        usedAi = true;
         for (const t of parsed.terms) {
           if (typeof t === 'string' && t.trim().length >= 3) {
             baseTerms.add(t.trim());
@@ -87,5 +140,5 @@ export async function expandSearchTerms(
     baseTerms.add('software engineer');
   }
 
-  return Array.from(baseTerms).slice(0, 10);
+  return { terms: Array.from(baseTerms).slice(0, 10), usedAi };
 }

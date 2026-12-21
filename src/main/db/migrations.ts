@@ -1,4 +1,12 @@
 import type { Database } from 'sql.js';
+import {
+  containsSensitivePersonalData,
+  isCommonNonSensitivePcdValue,
+  isProtectedPlaceholder,
+  isSensitivePersonalFieldLabel,
+  matchVaultField,
+  redactSecrets,
+} from '../../shared/security';
 
 export interface Migration {
   version: number;
@@ -419,5 +427,177 @@ export const MIGRATIONS: Migration[] = [
     run: (db) => {
       splitLegacySharedOrganizations(db);
     },
+  },
+  {
+    version: 6,
+    name: 'autonomous_agent_cache_rules_chat_vault_outcomes',
+    sql: `
+      CREATE TABLE IF NOT EXISTS ai_cache (
+        cache_key TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        scope_hash TEXT NOT NULL,
+        value_json TEXT NOT NULL,
+        estimated_tokens INTEGER NOT NULL DEFAULT 0,
+        hits INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        last_hit_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_ai_cache_kind ON ai_cache(kind);
+
+      CREATE TABLE IF NOT EXISTS agent_rules (
+        id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        source_text TEXT NOT NULL,
+        active INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS agent_chat (
+        id TEXT PRIMARY KEY,
+        role TEXT NOT NULL,
+        content TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_agent_chat_created ON agent_chat(created_at);
+
+      CREATE TABLE IF NOT EXISTS personal_vault (
+        field_key TEXT PRIMARY KEY,
+        encrypted_value TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      ALTER TABLE applications ADD COLUMN outcome TEXT NOT NULL DEFAULT 'none';
+      ALTER TABLE applications ADD COLUMN outcome_updated_at TEXT;
+      ALTER TABLE applications ADD COLUMN resume_language TEXT;
+      ALTER TABLE jobs ADD COLUMN analyzed_at TEXT;
+
+      CREATE INDEX IF NOT EXISTS idx_jobs_discovered ON jobs(discovered_at);
+      CREATE INDEX IF NOT EXISTS idx_jobs_analyzed ON jobs(analyzed_at);
+      CREATE INDEX IF NOT EXISTS idx_applications_submitted ON applications(submitted_at);
+    `,
+    run: (db) => {
+      // Backfill analyzed_at from the stored analysis JSON so daily statistics include history.
+      const rows = queryRows(
+        db,
+        'SELECT id, analysis_json FROM jobs WHERE analysis_json IS NOT NULL AND analyzed_at IS NULL'
+      );
+      for (const row of rows) {
+        try {
+          const parsed = JSON.parse(String(row.analysis_json)) as { analyzedAt?: string };
+          if (parsed?.analyzedAt) {
+            execParams(db, 'UPDATE jobs SET analyzed_at = ? WHERE id = ?', [
+              parsed.analyzedAt,
+              String(row.id),
+            ]);
+          }
+        } catch {
+          // Corrupt analysis JSON is left untouched.
+        }
+      }
+    },
+  },
+  {
+    version: 7,
+    name: 'email_monitoring_events',
+    sql: `
+      CREATE TABLE IF NOT EXISTS email_monitoring_events (
+        id TEXT PRIMARY KEY,
+        message_id TEXT NOT NULL UNIQUE,
+        application_id TEXT NOT NULL,
+        sender TEXT NOT NULL,
+        subject TEXT NOT NULL,
+        received_at TEXT NOT NULL,
+        classified_outcome TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_email_events_app ON email_monitoring_events(application_id);
+      CREATE INDEX IF NOT EXISTS idx_email_events_created ON email_monitoring_events(created_at DESC);
+    `,
+  },
+  {
+    version: 8,
+    name: 'sanitize_existing_sensitive_personal_records',
+    sql: '',
+    run: (db) => {
+      // NOTE: Plaintext records in `qa_memory` and `interventions.user_answer` are NOT deleted or
+      // overwritten here because schema migrations run before SecretStore (DPAPI) is attached.
+      // `AppRepositories.sanitizeExistingSensitiveRecords()` migrates those values into
+      // DPAPI-encrypted `personal_vault` / `intervention_ephemeral_secrets` FIRST, and only removes
+      // the legacy plaintext once encryption succeeds (preserving original data if encryption fails).
+
+      // 1. Scrub applications.filled_fields_json (audit display snapshot — never deletes source vault data)
+      const appRows = queryRows(db, 'SELECT id, filled_fields_json FROM applications');
+      for (const row of appRows) {
+        try {
+          const parsed = JSON.parse(String(row.filled_fields_json || '{}')) as Record<string, string>;
+          let changed = false;
+          for (const [k, v] of Object.entries(parsed)) {
+            if (typeof v !== 'string' || isProtectedPlaceholder(v)) continue;
+            const vaultKey = matchVaultField(k);
+            if (vaultKey === 'pcdInfo' && isCommonNonSensitivePcdValue(v)) continue;
+            if (isSensitivePersonalFieldLabel(k) || containsSensitivePersonalData(v)) {
+              parsed[k] = isSensitivePersonalFieldLabel(k) ? '[dado protegido]' : redactSecrets(v);
+              changed = true;
+            }
+          }
+          if (changed) {
+            execParams(db, 'UPDATE applications SET filled_fields_json = ? WHERE id = ?', [
+              JSON.stringify(parsed),
+              String(row.id),
+            ]);
+          }
+        } catch {
+          // leave malformed json untouched
+        }
+      }
+
+      // 2. Scrub activity_logs and agent_chat
+      const logRows = queryRows(db, 'SELECT id, message, details_json FROM activity_logs');
+      for (const row of logRows) {
+        const msg = String(row.message ?? '');
+        const details = row.details_json ? String(row.details_json) : null;
+        const nextMsg = redactSecrets(msg);
+        const nextDetails = details ? redactSecrets(details) : null;
+        if (nextMsg !== msg || nextDetails !== details) {
+          execParams(db, 'UPDATE activity_logs SET message = ?, details_json = ? WHERE id = ?', [
+            nextMsg,
+            nextDetails,
+            String(row.id),
+          ]);
+        }
+      }
+
+      const chatRows = queryRows(db, 'SELECT id, content FROM agent_chat');
+      for (const row of chatRows) {
+        const content = String(row.content ?? '');
+        const nextContent = redactSecrets(content);
+        if (nextContent !== content) {
+          execParams(db, 'UPDATE agent_chat SET content = ? WHERE id = ?', [
+            nextContent,
+            String(row.id),
+          ]);
+        }
+      }
+    },
+  },
+  {
+    version: 9,
+    name: 'intervention_ephemeral_secrets',
+    sql: `
+      CREATE TABLE IF NOT EXISTS intervention_ephemeral_secrets (
+        intervention_id TEXT PRIMARY KEY,
+        job_id TEXT NOT NULL,
+        application_id TEXT,
+        encrypted_value TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_ephemeral_secrets_job
+        ON intervention_ephemeral_secrets(job_id);
+      CREATE INDEX IF NOT EXISTS idx_ephemeral_secrets_app
+        ON intervention_ephemeral_secrets(application_id);
+    `,
   },
 ];

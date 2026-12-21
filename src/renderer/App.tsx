@@ -4,8 +4,8 @@ import {
   AlertCircle,
   Briefcase,
   FileCheck2,
+  Home,
   KeyRound,
-  LayoutDashboard,
   Pause,
   Play,
   RefreshCw,
@@ -18,22 +18,15 @@ import type { AgentRuntimeStatus, AppSettings, DashboardMetrics } from '../share
 import { getApi, isDesktopBridgeAvailable } from './lib/api';
 import { ApiManagerPage } from './pages/ApiManagerPage';
 import { ApplicationsPage } from './pages/ApplicationsPage';
-import { DashboardPage } from './pages/DashboardPage';
+import { DashboardPage, type MainNavTarget } from './pages/DashboardPage';
 import { InterventionsPage } from './pages/InterventionsPage';
 import { JobsPage } from './pages/JobsPage';
 import { LogsPage } from './pages/LogsPage';
 import { ProfilePage } from './pages/ProfilePage';
 import { SettingsPage } from './pages/SettingsPage';
 
-type TabId =
-  | 'dashboard'
-  | 'jobs'
-  | 'applications'
-  | 'interventions'
-  | 'profile'
-  | 'apis'
-  | 'settings'
-  | 'logs';
+type TabId = 'home' | 'applications' | 'profile' | 'apis' | 'settings' | 'logs';
+type ApplicationsSubTab = 'pending' | 'applications' | 'jobs';
 
 const DEFAULT_STATUS: AgentRuntimeStatus = {
   state: 'idle',
@@ -45,12 +38,15 @@ const DEFAULT_STATUS: AgentRuntimeStatus = {
   deferredDailyLimitTasks: 0,
   nextQuotaResumeAt: null,
   todayApplications: 0,
+  todayConfirmedApplications: 0,
+  todayPendingVerification: 0,
   todayAnalyzed: 0,
   lastCycleAt: null,
 };
 
 export const App: React.FC = () => {
-  const [activeTab, setActiveTab] = useState<TabId>('dashboard');
+  const [activeTab, setActiveTab] = useState<TabId>('home');
+  const [appSubTab, setAppSubTab] = useState<ApplicationsSubTab>('applications');
   const [agentStatus, setAgentStatus] = useState<AgentRuntimeStatus>(DEFAULT_STATUS);
   const [metrics, setMetrics] = useState<DashboardMetrics | null>(null);
   const [settings, setSettings] = useState<AppSettings | null>(null);
@@ -63,6 +59,31 @@ export const App: React.FC = () => {
     const prefersDark = window.matchMedia?.('(prefers-color-scheme: dark)').matches;
     const effective = theme === 'system' ? (prefersDark ? 'dark' : 'light') : theme;
     document.documentElement.setAttribute('data-theme', effective);
+  }, []);
+
+  const navigateTo = useCallback((target: MainNavTarget | string) => {
+    if (target === 'applications:pending' || target === 'interventions') {
+      setActiveTab('applications');
+      setAppSubTab('pending');
+      return;
+    }
+    if (target === 'applications:jobs' || target === 'jobs') {
+      setActiveTab('applications');
+      setAppSubTab('jobs');
+      return;
+    }
+    if (target === 'applications') {
+      setActiveTab('applications');
+      setAppSubTab('applications');
+      return;
+    }
+    if (target === 'dashboard' || target === 'home') {
+      setActiveTab('home');
+      return;
+    }
+    if (target === 'profile' || target === 'apis' || target === 'settings' || target === 'logs') {
+      setActiveTab(target);
+    }
   }, []);
 
   const refreshGlobal = useCallback(async () => {
@@ -92,11 +113,15 @@ export const App: React.FC = () => {
       setRefreshTick((t) => t + 1);
       void refreshGlobal();
     });
+    const unsubNav = api.onNavigate((target) => {
+      navigateTo(target);
+    });
     return () => {
       unsubStatus();
       unsubData();
+      unsubNav();
     };
-  }, [bridgeReady, refreshGlobal]);
+  }, [bridgeReady, navigateTo, refreshGlobal]);
 
   const handleControl = async (action: 'start' | 'pause' | 'stop' | 'search') => {
     try {
@@ -127,27 +152,26 @@ export const App: React.FC = () => {
     );
   }
 
-  const navItems: Array<{ id: TabId; label: string; icon: React.ReactNode; badge?: number }> = [
-    { id: 'dashboard', label: 'Dashboard', icon: <LayoutDashboard size={17} /> },
-    { id: 'jobs', label: 'Vagas', icon: <Briefcase size={17} />, badge: metrics?.highFitJobs || undefined },
+  const pendingActionCount =
+    (metrics?.pendingInterventions ?? 0) +
+    (metrics?.awaitingApproval ?? 0) +
+    (metrics?.pendingVerificationApplications ?? 0);
+
+  const primaryNav: Array<{ id: TabId; label: string; icon: React.ReactNode; badge?: number }> = [
+    { id: 'home', label: 'Início', icon: <Home size={17} /> },
     {
       id: 'applications',
       label: 'Candidaturas',
       icon: <FileCheck2 size={17} />,
-      badge:
-        (metrics?.awaitingApproval ?? 0) + (metrics?.pendingVerificationApplications ?? 0) ||
-        undefined,
+      badge: pendingActionCount || undefined,
     },
-    {
-      id: 'interventions',
-      label: 'Pendências',
-      icon: <AlertCircle size={17} />,
-      badge: metrics?.pendingInterventions || undefined,
-    },
-    { id: 'profile', label: 'Perfil & Currículo', icon: <UserCheck size={17} /> },
-    { id: 'apis', label: 'APIs & Modelos', icon: <KeyRound size={17} /> },
-    { id: 'settings', label: 'Configurações', icon: <Settings size={17} /> },
-    { id: 'logs', label: 'Histórico & Fila', icon: <ScrollText size={17} /> },
+    { id: 'profile', label: 'Meu perfil', icon: <UserCheck size={17} /> },
+  ];
+
+  const advancedNav: Array<{ id: TabId; label: string; icon: React.ReactNode }> = [
+    { id: 'apis', label: 'IA & Chaves Groq', icon: <KeyRound size={16} /> },
+    { id: 'settings', label: 'Plataformas & E-mail', icon: <Settings size={16} /> },
+    { id: 'logs', label: 'Histórico & Fila', icon: <ScrollText size={16} /> },
   ];
 
   const stateLabels: Record<AgentRuntimeStatus['state'], string> = {
@@ -171,12 +195,33 @@ export const App: React.FC = () => {
           <div className="brand-mark">BV</div>
           <div>
             <div className="brand-title">Busca Vagas</div>
-            <div className="brand-sub">Windows 64 bits · Local</div>
+            <div className="brand-sub">Agente Autônomo · Local</div>
           </div>
         </div>
 
         <nav className="nav-list">
-          {navItems.map((item) => (
+          {primaryNav.map((item) => (
+            <button
+              key={item.id}
+              className={`nav-btn ${activeTab === item.id ? 'active' : ''}`}
+              onClick={() => {
+                setActiveTab(item.id);
+                if (item.id === 'applications' && pendingActionCount > 0) {
+                  setAppSubTab('pending');
+                }
+              }}
+            >
+              <span className="nav-btn-left">
+                {item.icon}
+                <span>{item.label}</span>
+              </span>
+              {item.badge ? <span className="badge-count">{item.badge}</span> : null}
+            </button>
+          ))}
+
+          <div className="sidebar-section-label">Avançado</div>
+
+          {advancedNav.map((item) => (
             <button
               key={item.id}
               className={`nav-btn ${activeTab === item.id ? 'active' : ''}`}
@@ -186,7 +231,6 @@ export const App: React.FC = () => {
                 {item.icon}
                 <span>{item.label}</span>
               </span>
-              {item.badge ? <span className="badge-count">{item.badge}</span> : null}
             </button>
           ))}
         </nav>
@@ -197,7 +241,11 @@ export const App: React.FC = () => {
             {settings ? modeLabels[settings.operationMode] : 'Assistido'}
           </div>
           <div className="kpi-meta">
-            Hoje: {agentStatus.todayApplications}/{settings?.maxApplicationsPerDay ?? 10} envios
+            Hoje: {agentStatus.todayConfirmedApplications}/{settings?.maxApplicationsPerDay ?? 10}{' '}
+            confirmadas
+            {agentStatus.todayPendingVerification > 0
+              ? ` (+${agentStatus.todayPendingVerification} verif.)`
+              : ''}
           </div>
         </div>
       </aside>
@@ -245,17 +293,74 @@ export const App: React.FC = () => {
             </div>
           )}
 
-          {activeTab === 'dashboard' && (
+          {(agentStatus.state === 'idle' || agentStatus.state === 'paused') &&
+            agentStatus.pendingTasks > 0 && (
+              <div className="alert alert-warning space-between" style={{ marginBottom: 16 }}>
+                <div>
+                  <strong>Fila aguardando execução:</strong> há{' '}
+                  <strong>{agentStatus.pendingTasks}</strong> tarefa(s) pendente(s) esperando o agente
+                  sair do estado <strong>{agentStatus.state === 'paused' ? 'pausado' : 'parado'}</strong>.
+                </div>
+                <button className="btn btn-primary btn-sm" onClick={() => void handleControl('start')}>
+                  <Play size={13} /> {agentStatus.state === 'paused' ? 'Retomar agente' : 'Iniciar agente'}
+                </button>
+              </div>
+            )}
+
+          {activeTab === 'home' && (
             <DashboardPage
-              metrics={metrics}
               agentStatus={agentStatus}
               refreshTick={refreshTick}
-              onNavigate={(tab) => setActiveTab(tab)}
+              onNavigate={navigateTo}
             />
           )}
-          {activeTab === 'jobs' && <JobsPage refreshTick={refreshTick} />}
-          {activeTab === 'applications' && <ApplicationsPage refreshTick={refreshTick} />}
-          {activeTab === 'interventions' && <InterventionsPage refreshTick={refreshTick} />}
+
+          {activeTab === 'applications' && (
+            <div className="stack">
+              <div className="page-header" style={{ marginBottom: 4 }}>
+                <div>
+                  <h1 className="page-title">Candidaturas, Pendências e Vagas</h1>
+                  <p className="page-subtitle">
+                    Resolva apenas o que precisa da sua decisão, acompanhe retornos e explore todas as vagas analisadas.
+                  </p>
+                </div>
+              </div>
+
+              <div className="subtab-bar">
+                <button
+                  className={`subtab-btn ${appSubTab === 'pending' ? 'active' : ''}`}
+                  onClick={() => setAppSubTab('pending')}
+                >
+                  <AlertCircle size={14} /> Pendências
+                  {pendingActionCount > 0 && <span className="badge-count">{pendingActionCount}</span>}
+                </button>
+                <button
+                  className={`subtab-btn ${appSubTab === 'applications' ? 'active' : ''}`}
+                  onClick={() => setAppSubTab('applications')}
+                >
+                  <FileCheck2 size={14} /> Candidaturas ({metrics?.confirmedApplications ?? 0})
+                </button>
+                <button
+                  className={`subtab-btn ${appSubTab === 'jobs' ? 'active' : ''}`}
+                  onClick={() => setAppSubTab('jobs')}
+                >
+                  <Briefcase size={14} /> Vagas ({metrics?.totalJobs ?? 0})
+                </button>
+              </div>
+
+              {appSubTab === 'pending' && (
+                <div className="stack">
+                  <InterventionsPage refreshTick={refreshTick} embedded />
+                  <ApplicationsPage refreshTick={refreshTick} embedded onlyNeedsAction />
+                </div>
+              )}
+              {appSubTab === 'applications' && (
+                <ApplicationsPage refreshTick={refreshTick} embedded />
+              )}
+              {appSubTab === 'jobs' && <JobsPage refreshTick={refreshTick} embedded />}
+            </div>
+          )}
+
           {activeTab === 'profile' && <ProfilePage />}
           {activeTab === 'apis' && <ApiManagerPage refreshTick={refreshTick} />}
           {activeTab === 'settings' && (

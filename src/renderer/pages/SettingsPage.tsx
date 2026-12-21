@@ -1,6 +1,11 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Download, Save, Trash2 } from 'lucide-react';
-import type { AppSettings, PlatformConfig } from '../../shared/types';
+import { Download, Mail, RefreshCw, Save, Trash2 } from 'lucide-react';
+import type {
+  AppSettings,
+  EmailMonitorConfig,
+  EmailMonitorEvent,
+  PlatformConfig,
+} from '../../shared/types';
 import { getApi } from '../lib/api';
 
 interface Props {
@@ -21,6 +26,9 @@ function parseTargetsList(text: string): string[] {
 export const SettingsPage: React.FC<Props> = ({ onSettingsChanged }) => {
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [platforms, setPlatforms] = useState<PlatformConfig[]>([]);
+  const [emailConfig, setEmailConfig] = useState<EmailMonitorConfig | null>(null);
+  const [emailPasswordDraft, setEmailPasswordDraft] = useState('');
+  const [emailEvents, setEmailEvents] = useState<EmailMonitorEvent[]>([]);
   const [targetsDraft, setTargetsDraft] = useState<Record<string, string>>({});
   const [tokensDraft, setTokensDraft] = useState<Record<string, string>>({});
   const [feedback, setFeedback] = useState<{ type: 'info' | 'warning' | 'success'; text: string } | null>(
@@ -29,9 +37,16 @@ export const SettingsPage: React.FC<Props> = ({ onSettingsChanged }) => {
   const [busy, setBusy] = useState(false);
 
   const load = useCallback(async () => {
-    const [s, p] = await Promise.all([getApi().getSettings(), getApi().listPlatforms()]);
+    const [s, p, eCfg, eEvts] = await Promise.all([
+      getApi().getSettings(),
+      getApi().listPlatforms(),
+      getApi().getEmailConfig(),
+      getApi().listEmailEvents(),
+    ]);
     setSettings(s);
     setPlatforms(p);
+    setEmailConfig(eCfg);
+    setEmailEvents(eEvts);
     const drafts: Record<string, string> = {};
     for (const item of p) {
       drafts[item.id] = item.targets.join(', ');
@@ -74,6 +89,63 @@ export const SettingsPage: React.FC<Props> = ({ onSettingsChanged }) => {
       setTokensDraft({ ...tokensDraft, [p.id]: '' });
       await load();
       setFeedback({ type: 'success', text: `Configuração da plataforma ${p.name} salva.` });
+    } catch (err) {
+      setFeedback({ type: 'warning', text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSaveEmailConfig = async () => {
+    if (!emailConfig) return;
+    setBusy(true);
+    try {
+      const saved = await getApi().saveEmailConfig({
+        enabled: emailConfig.enabled,
+        provider: emailConfig.provider,
+        host: emailConfig.host,
+        port: emailConfig.port,
+        username: emailConfig.username,
+        password: emailPasswordDraft.trim() || undefined,
+        folder: emailConfig.folder || 'INBOX',
+      });
+      setEmailConfig(saved);
+      setEmailPasswordDraft('');
+      setFeedback({
+        type: 'success',
+        text: 'Configuração de monitoramento de e-mails salva (senha criptografada via DPAPI).',
+      });
+    } catch (err) {
+      setFeedback({ type: 'warning', text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleTestEmail = async () => {
+    setBusy(true);
+    try {
+      const res = await getApi().testEmailConnection();
+      setFeedback({ type: res.ok ? 'success' : 'warning', text: res.message });
+      await load();
+    } catch (err) {
+      setFeedback({ type: 'warning', text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSyncEmail = async () => {
+    setBusy(true);
+    try {
+      const res = await getApi().syncEmailsNow();
+      await load();
+      setFeedback({
+        type: res.error ? 'warning' : 'success',
+        text: res.error
+          ? `Erro na sincronização: ${res.error}`
+          : `Sincronização concluída: ${res.checked} e-mail(s) verificado(s), ${res.matched} relacionado(s) e ${res.updated} candidatura(s) atualizada(s).`,
+      });
     } catch (err) {
       setFeedback({ type: 'warning', text: err instanceof Error ? err.message : String(err) });
     } finally {
@@ -270,7 +342,7 @@ export const SettingsPage: React.FC<Props> = ({ onSettingsChanged }) => {
               checked={settings.minimizeToTray}
               onChange={(e) => setSettings({ ...settings, minimizeToTray: e.target.checked })}
             />
-            Minimizar para a bandeja do Windows ao fechar
+            Manter em segundo plano na bandeja do Windows ao fechar (desmarcado = encerra completamente pelo X)
           </label>
           <label className="row" style={{ gap: 6, cursor: 'pointer' }}>
             <input
@@ -371,7 +443,7 @@ export const SettingsPage: React.FC<Props> = ({ onSettingsChanged }) => {
               </label>
             </div>
 
-            {['greenhouse', 'lever', 'ashby', 'gupy', 'corporate'].includes(p.id) && (
+            {['greenhouse', 'lever', 'ashby', 'gupy', 'inhire', 'corporate'].includes(p.id) && (
               <div className="grid-2">
                 <div>
                   <label className="field-label">
@@ -414,6 +486,169 @@ export const SettingsPage: React.FC<Props> = ({ onSettingsChanged }) => {
           </div>
         ))}
       </div>
+
+      {emailConfig && (
+        <div className="card stack">
+          <div className="space-between">
+            <div>
+              <h2 className="card-title" style={{ margin: 0 }}>
+                <Mail size={15} style={{ verticalAlign: 'middle', marginRight: 6 }} />
+                Monitoramento Autorizado de E-mails (Processos Seletivos)
+              </h2>
+              <p className="kpi-meta" style={{ margin: '4px 0 0' }}>
+                Lê apenas e-mails recentes em modo somente leitura (IMAP TLS) para identificar convites de
+                entrevista, avanços, propostas ou recusas e atualizar suas candidaturas automaticamente, sem gastar tokens.
+              </p>
+            </div>
+            <label className="row" style={{ gap: 6, cursor: 'pointer', fontWeight: 600 }}>
+              <input
+                type="checkbox"
+                checked={emailConfig.enabled}
+                onChange={(e) => setEmailConfig({ ...emailConfig, enabled: e.target.checked })}
+              />
+              Ativar monitoramento
+            </label>
+          </div>
+
+          <div className="grid-3">
+            <div>
+              <label className="field-label">Provedor</label>
+              <select
+                className="select"
+                value={emailConfig.provider}
+                onChange={(e) => {
+                  const provider = e.target.value as EmailMonitorConfig['provider'];
+                  const nextHost =
+                    provider === 'gmail'
+                      ? 'imap.gmail.com'
+                      : provider === 'outlook'
+                        ? 'outlook.office365.com'
+                        : emailConfig.host;
+                  setEmailConfig({ ...emailConfig, provider, host: nextHost, port: 993 });
+                }}
+              >
+                <option value="gmail">Gmail (imap.gmail.com)</option>
+                <option value="outlook">Outlook / Hotmail (outlook.office365.com)</option>
+                <option value="custom">Servidor IMAP personalizado</option>
+              </select>
+            </div>
+            <div>
+              <label className="field-label">Servidor IMAP</label>
+              <input
+                className="input"
+                value={emailConfig.host}
+                onChange={(e) => setEmailConfig({ ...emailConfig, host: e.target.value })}
+              />
+            </div>
+            <div className="row" style={{ flexWrap: 'nowrap', gap: 8 }}>
+              <div style={{ width: 90 }}>
+                <label className="field-label">Porta</label>
+                <input
+                  className="input"
+                  type="number"
+                  value={emailConfig.port}
+                  onChange={(e) =>
+                    setEmailConfig({ ...emailConfig, port: Number(e.target.value) || 993 })
+                  }
+                />
+              </div>
+              <div style={{ flex: 1 }}>
+                <label className="field-label">Pasta</label>
+                <input
+                  className="input"
+                  value={emailConfig.folder}
+                  onChange={(e) => setEmailConfig({ ...emailConfig, folder: e.target.value })}
+                />
+              </div>
+            </div>
+            <div>
+              <label className="field-label">Seu e-mail</label>
+              <input
+                className="input"
+                placeholder="seu.email@gmail.com"
+                value={emailConfig.username}
+                onChange={(e) => setEmailConfig({ ...emailConfig, username: e.target.value })}
+              />
+            </div>
+            <div>
+              <label className="field-label">
+                Senha de aplicativo (DPAPI) {emailConfig.hasPassword ? '· Salva' : ''}
+              </label>
+              <input
+                className="input"
+                type="password"
+                placeholder={
+                  emailConfig.hasPassword
+                    ? 'Deixe vazio para manter a senha salva'
+                    : 'Use uma Senha de App (não a senha principal)'
+                }
+                value={emailPasswordDraft}
+                onChange={(e) => setEmailPasswordDraft(e.target.value)}
+              />
+            </div>
+            <div className="row" style={{ alignItems: 'flex-end' }}>
+              <button
+                className="btn btn-primary btn-sm"
+                disabled={busy}
+                onClick={() => void handleSaveEmailConfig()}
+              >
+                <Save size={14} /> Salvar
+              </button>
+              <button
+                className="btn btn-sm"
+                disabled={busy}
+                onClick={() => void handleTestEmail()}
+              >
+                Testar conexão
+              </button>
+              <button
+                className="btn btn-sm"
+                disabled={busy || !emailConfig.enabled}
+                onClick={() => void handleSyncEmail()}
+              >
+                <RefreshCw size={14} /> Sincronizar agora
+              </button>
+            </div>
+          </div>
+
+          {emailConfig.lastSyncAt && (
+            <div className="kpi-meta">
+              Última sincronização: {new Date(emailConfig.lastSyncAt).toLocaleString('pt-BR')}
+            </div>
+          )}
+          {emailConfig.lastError && (
+            <div className="alert alert-warning">Último erro IMAP: {emailConfig.lastError}</div>
+          )}
+
+          {emailEvents.length > 0 && (
+            <div>
+              <div className="field-label">Últimas atualizações identificadas por e-mail</div>
+              <table className="table">
+                <thead>
+                  <tr>
+                    <th>Data</th>
+                    <th>Remetente</th>
+                    <th>Assunto</th>
+                    <th>Classificação</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {emailEvents.slice(0, 8).map((ev) => (
+                    <tr key={ev.id}>
+                      <td className="mono">{new Date(ev.receivedAt).toLocaleDateString('pt-BR')}</td>
+                      <td>{ev.sender}</td>
+                      <td>{ev.subject}</td>
+                      <td>
+                        <span className="tag tag-accent">{ev.classifiedOutcome}</span>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
 
       <div className="card stack">
         <h2 className="card-title">Privacidade e Controle dos Seus Dados</h2>

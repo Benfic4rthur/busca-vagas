@@ -1,10 +1,26 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { FileUp, Plus, RefreshCw, Save, Sparkles, Trash2 } from 'lucide-react';
+import {
+  BookOpen,
+  Eye,
+  EyeOff,
+  FileUp,
+  Globe,
+  HelpCircle,
+  Lock,
+  Plus,
+  RefreshCw,
+  Save,
+  Shield,
+  Sparkles,
+  Trash2,
+  UserCheck,
+} from 'lucide-react';
 import type {
   ContractType,
   EducationItem,
   ExperienceItem,
   LanguageItem,
+  PersonalVaultData,
   ProfessionalProfile,
   ProjectItem,
   QaMemoryItem,
@@ -29,12 +45,36 @@ function createLocalId(prefix: string): string {
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
+type ProfileSubTab = 'main' | 'knowledge' | 'vault' | 'qa';
+
+const EMPTY_VAULT: PersonalVaultData = {
+  cpf: '',
+  rg: '',
+  birthDate: '',
+  nationality: '',
+  addressStreet: '',
+  addressNumber: '',
+  addressComplement: '',
+  addressDistrict: '',
+  addressCity: '',
+  addressState: '',
+  addressZip: '',
+  secondaryEmail: '',
+  secondaryPhone: '',
+  pcdInfo: '',
+  otherDocuments: '',
+};
+
 export const ProfilePage: React.FC = () => {
+  const [subTab, setSubTab] = useState<ProfileSubTab>('main');
   const [profile, setProfile] = useState<ProfessionalProfile | null>(null);
   const [csvDrafts, setCsvDrafts] = useState<Record<CsvFieldKey, string> | null>(null);
   const [expSkillDrafts, setExpSkillDrafts] = useState<Record<string, string>>({});
   const [projectTechDrafts, setProjectTechDrafts] = useState<Record<string, string>>({});
   const [certDraft, setCertDraft] = useState('');
+  const [detailedDraft, setDetailedDraft] = useState('');
+  const [vault, setVault] = useState<PersonalVaultData>(EMPTY_VAULT);
+  const [showSensitiveDocs, setShowSensitiveDocs] = useState(false);
   const [qaList, setQaList] = useState<QaMemoryItem[]>([]);
   const [newQ, setNewQ] = useState('');
   const [newA, setNewA] = useState('');
@@ -49,12 +89,18 @@ export const ProfilePage: React.FC = () => {
     setExpSkillDrafts(drafts.expSkillDrafts);
     setProjectTechDrafts(drafts.projectTechDrafts);
     setCertDraft(drafts.certDraft);
+    setDetailedDraft(p.detailedProfile ?? '');
   }, []);
 
   const load = useCallback(async () => {
-    const [p, qa] = await Promise.all([getApi().getProfile(), getApi().listQaMemory()]);
+    const [p, qa, v] = await Promise.all([
+      getApi().getProfile(),
+      getApi().listQaMemory(),
+      getApi().getPersonalVault(),
+    ]);
     hydrateProfile(p);
     setQaList(qa);
+    setVault({ ...EMPTY_VAULT, ...v });
   }, [hydrateProfile]);
 
   useEffect(() => {
@@ -279,6 +325,70 @@ export const ProfilePage: React.FC = () => {
     }
   };
 
+  const handleImportResumeEn = async () => {
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const res = await getApi().importResumeEnDialog();
+      if (!res.cancelled && res.profile) {
+        hydrateProfile(res.profile);
+        setFeedback(
+          `Currículo em inglês "${res.profile.resumeEnFileName}" importado (${res.extractedChars ?? 0} caracteres). Ele será anexado automaticamente em vagas em inglês.`
+        );
+      }
+    } catch (err) {
+      setFeedback(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRemoveResumeEn = async () => {
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const updated = await getApi().removeResumeEn();
+      hydrateProfile(updated);
+      setFeedback('Currículo em inglês removido.');
+    } catch (err) {
+      setFeedback(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSaveDetailedProfile = async () => {
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const saved = await getApi().saveDetailedProfile(detailedDraft);
+      hydrateProfile(saved);
+      setFeedback(
+        `Base de conhecimento privada salva (${saved.detailedProfile.length.toLocaleString('pt-BR')} caracteres). Apenas trechos relevantes serão recuperados para cada tarefa.`
+      );
+    } catch (err) {
+      setFeedback(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSaveVault = async () => {
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const saved = await getApi().savePersonalVault(vault);
+      setVault({ ...EMPTY_VAULT, ...saved });
+      setFeedback(
+        'Documentos e endereço protegidos salvos com criptografia local (DPAPI). Nenhum valor sensível é enviado à IA.'
+      );
+    } catch (err) {
+      setFeedback(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleAddQa = async () => {
     if (!newQ.trim() || !newA.trim()) return;
     await getApi().saveQaMemory({ questionOriginal: newQ, answer: newA });
@@ -287,79 +397,186 @@ export const ProfilePage: React.FC = () => {
     setQaList(await getApi().listQaMemory());
   };
 
+  const vaultFilledCount = Object.values(vault).filter((v) => v.trim().length > 0).length;
+  const detailedBlocksCount = detailedDraft
+    .trim()
+    .split(/\n\s*\n+/)
+    .filter((b) => b.trim().length > 0).length;
+
   return (
     <div className="stack">
       <div className="page-header">
         <div>
-          <h1 className="page-title">Perfil Profissional e Currículo</h1>
+          <h1 className="page-title">Meu Perfil</h1>
           <p className="page-subtitle">
-            Base permanente de conhecimento do agente. Importe PDF ou DOCX e edite todos os detalhes do seu perfil.
+            Centralize seus currículos (PT e EN), perfil detalhado privado, documentos protegidos e memória de respostas.
           </p>
         </div>
-        <div className="row">
-          <button className="btn" disabled={busy} onClick={() => void handleImportResume()}>
-            <FileUp size={15} /> Importar PDF / DOCX
-          </button>
+        {subTab === 'main' && (
+          <div className="row">
+            <button className="btn btn-primary" disabled={busy} onClick={() => void handleSave()}>
+              <Save size={15} /> Salvar Perfil
+            </button>
+          </div>
+        )}
+        {subTab === 'knowledge' && (
           <button
-            className="btn"
-            disabled={busy || !profile.resumeRawText}
-            title="Lê novamente o currículo já importado (sem gastar tokens) e completa as seções que faltam, sem apagar o que você digitou."
-            onClick={() => void handleReprocess()}
+            className="btn btn-primary"
+            disabled={busy}
+            onClick={() => void handleSaveDetailedProfile()}
           >
-            <RefreshCw size={15} /> Reprocessar currículo
+            <Save size={15} /> Salvar Base Privada
           </button>
-          <button
-            className="btn"
-            disabled={busy || !profile.resumeFileName}
-            onClick={() => void handleStructureAi()}
-          >
-            <Sparkles size={15} /> Estruturar com IA (Groq)
+        )}
+        {subTab === 'vault' && (
+          <button className="btn btn-primary" disabled={busy} onClick={() => void handleSaveVault()}>
+            <Save size={15} /> Salvar Documentos Protegidos
           </button>
-          <button className="btn btn-primary" disabled={busy} onClick={() => void handleSave()}>
-            <Save size={15} /> Salvar Perfil
-          </button>
-        </div>
+        )}
+      </div>
+
+      <div className="subtab-bar">
+        <button
+          className={`subtab-btn ${subTab === 'main' ? 'active' : ''}`}
+          onClick={() => setSubTab('main')}
+        >
+          <UserCheck size={14} /> Currículos e Perfil
+        </button>
+        <button
+          className={`subtab-btn ${subTab === 'knowledge' ? 'active' : ''}`}
+          onClick={() => setSubTab('knowledge')}
+        >
+          <BookOpen size={14} /> Base Privada
+          {detailedDraft.trim().length > 0 && (
+            <span className="tag tag-accent">{Math.round(detailedDraft.length / 1000)}k</span>
+          )}
+        </button>
+        <button
+          className={`subtab-btn ${subTab === 'vault' ? 'active' : ''}`}
+          onClick={() => setSubTab('vault')}
+        >
+          <Lock size={14} /> Documentos (DPAPI)
+          {vaultFilledCount > 0 && <span className="tag tag-success">{vaultFilledCount}</span>}
+        </button>
+        <button
+          className={`subtab-btn ${subTab === 'qa' ? 'active' : ''}`}
+          onClick={() => setSubTab('qa')}
+        >
+          <HelpCircle size={14} /> Respostas Salvas ({qaList.length})
+        </button>
       </div>
 
       {feedback && <div className="alert">{feedback}</div>}
 
-      {lastReport && (
-        <div className={`alert ${lastReport.incompleteSections.length > 0 ? 'alert-warning' : 'alert-success'}`}>
-          <strong>Resultado da leitura do currículo</strong>
-          <table className="table" style={{ marginTop: 8 }}>
-            <thead>
-              <tr>
-                <th>Seção</th>
-                <th>No currículo</th>
-                <th>Antes</th>
-                <th>Agora</th>
-                <th>Situação</th>
-              </tr>
-            </thead>
-            <tbody>
-              {lastReport.sections.map((s) => (
-                <tr key={s.section}>
-                  <td>{s.label}</td>
-                  <td>{s.foundInResume}</td>
-                  <td>{s.before}</td>
-                  <td>{s.after}</td>
-                  <td>
-                    {s.complete ? 'Completa' : 'Incompleta'}
-                    {s.note ? ` — ${s.note}` : ''}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      )}
+      {subTab === 'main' && (
+        <>
+          <div className="grid-2">
+            <div className="card stack" style={{ gap: 10 }}>
+              <div className="space-between">
+                <h2 className="card-title" style={{ margin: 0 }}>
+                  Currículo em Português (PT-BR)
+                </h2>
+                <span className={`tag ${profile.resumeFileName ? 'tag-success' : ''}`}>
+                  {profile.resumeFileName ? 'Cadastrado' : 'Pendente'}
+                </span>
+              </div>
+              <div className="kpi-meta">
+                {profile.resumeFileName ? (
+                  <>
+                    <strong>{profile.resumeFileName}</strong> ({profile.resumeRawText.length.toLocaleString('pt-BR')} caracteres extraídos)
+                  </>
+                ) : (
+                  'Usado para vagas em português e para preencher seu perfil automaticamente.'
+                )}
+              </div>
+              <div className="row">
+                <button className="btn btn-sm" disabled={busy} onClick={() => void handleImportResume()}>
+                  <FileUp size={14} /> {profile.resumeFileName ? 'Trocar PDF / DOCX' : 'Importar PDF / DOCX'}
+                </button>
+                <button
+                  className="btn btn-sm"
+                  disabled={busy || !profile.resumeRawText}
+                  title="Lê novamente o currículo já importado (sem gastar tokens) e completa as seções que faltam, sem apagar o que você digitou."
+                  onClick={() => void handleReprocess()}
+                >
+                  <RefreshCw size={14} /> Reprocessar local
+                </button>
+                <button
+                  className="btn btn-sm"
+                  disabled={busy || !profile.resumeFileName}
+                  onClick={() => void handleStructureAi()}
+                >
+                  <Sparkles size={14} /> Estruturar com IA
+                </button>
+              </div>
+            </div>
 
-      {profile.resumeFileName && (
-        <div className="alert alert-success">
-          Currículo ativo: <strong>{profile.resumeFileName}</strong> ({profile.resumeRawText.length}{' '}
-          caracteres extraídos localmente)
-        </div>
-      )}
+            <div className="card stack" style={{ gap: 10 }}>
+              <div className="space-between">
+                <h2 className="card-title" style={{ margin: 0 }}>
+                  <Globe size={15} style={{ verticalAlign: 'middle', marginRight: 6 }} />
+                  Currículo em Inglês (EN)
+                </h2>
+                <span className={`tag ${profile.resumeEnFileName ? 'tag-success' : ''}`}>
+                  {profile.resumeEnFileName ? 'Cadastrado' : 'Opcional'}
+                </span>
+              </div>
+              <div className="kpi-meta">
+                {profile.resumeEnFileName ? (
+                  <>
+                    <strong>{profile.resumeEnFileName}</strong> ({profile.resumeEnRawText.length.toLocaleString('pt-BR')} caracteres) — selecionado automaticamente em vagas em inglês.
+                  </>
+                ) : (
+                  'Quando cadastrado, o agente escolhe automaticamente este arquivo em candidaturas para vagas em inglês.'
+                )}
+              </div>
+              <div className="row">
+                <button className="btn btn-sm" disabled={busy} onClick={() => void handleImportResumeEn()}>
+                  <FileUp size={14} /> {profile.resumeEnFileName ? 'Trocar currículo EN' : 'Importar PDF / DOCX (EN)'}
+                </button>
+                {profile.resumeEnFileName && (
+                  <button
+                    className="btn btn-sm"
+                    disabled={busy}
+                    onClick={() => void handleRemoveResumeEn()}
+                  >
+                    <Trash2 size={14} /> Remover
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {lastReport && (
+            <div className={`alert ${lastReport.incompleteSections.length > 0 ? 'alert-warning' : 'alert-success'}`}>
+              <strong>Resultado da leitura do currículo</strong>
+              <table className="table" style={{ marginTop: 8 }}>
+                <thead>
+                  <tr>
+                    <th>Seção</th>
+                    <th>No currículo</th>
+                    <th>Antes</th>
+                    <th>Agora</th>
+                    <th>Situação</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {lastReport.sections.map((s) => (
+                    <tr key={s.section}>
+                      <td>{s.label}</td>
+                      <td>{s.foundInResume}</td>
+                      <td>{s.before}</td>
+                      <td>{s.after}</td>
+                      <td>
+                        {s.complete ? 'Completa' : 'Incompleta'}
+                        {s.note ? ` — ${s.note}` : ''}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
 
       <div className="card stack">
         <h2 className="card-title">Dados Profissionais e Links</h2>
@@ -964,60 +1181,290 @@ export const ProfilePage: React.FC = () => {
           </div>
         </div>
       </div>
+        </>
+      )}
 
-      {/* Memória Q&A */}
-      <div className="card stack">
-        <h2 className="card-title">Memória de Perguntas e Respostas Reutilizáveis</h2>
-        <div className="grid-2">
-          <input
-            className="input"
-            placeholder="Pergunta recorrente (ex: Possui disponibilidade para viagens?)"
-            value={newQ}
-            onChange={(e) => setNewQ(e.target.value)}
+      {subTab === 'knowledge' && (
+        <div className="card stack">
+          <div className="space-between">
+            <div>
+              <h2 className="card-title" style={{ margin: 0 }}>
+                Base de Conhecimento Profissional Privada
+              </h2>
+              <p className="kpi-meta" style={{ margin: '4px 0 0' }}>
+                Cole aqui seu perfil detalhado (histórico estendido, projetos, métricas, contextos técnicos, preferências).
+              </p>
+            </div>
+            <span className="tag tag-accent">
+              {detailedDraft.length.toLocaleString('pt-BR')} / 40.000 caracteres · {detailedBlocksCount} bloco(s)
+            </span>
+          </div>
+
+          <div className="alert alert-success">
+            <Shield size={14} style={{ verticalAlign: 'middle', marginRight: 6 }} />
+            <strong>Privacidade e economia de tokens:</strong> este texto <strong>nunca é anexado como currículo</strong> e{' '}
+            <strong>nunca é enviado inteiro à IA</strong>. Para cada vaga ou pergunta, o aplicativo recupera localmente
+            apenas os parágrafos relevantes (mascarando CPF/RG/CEP automaticamente).
+          </div>
+
+          <textarea
+            className="textarea"
+            rows={18}
+            maxLength={40000}
+            placeholder="Separe os assuntos por linhas em branco com títulos curtos (ex.: Projetos em Node.js, Experiência com Cloud/AWS, Preferências de carreira) para melhorar a recuperação local de trechos..."
+            value={detailedDraft}
+            onChange={(e) => setDetailedDraft(e.target.value)}
           />
-          <div className="row" style={{ flexWrap: 'nowrap' }}>
-            <input
-              className="input"
-              placeholder="Resposta padrão verificada"
-              value={newA}
-              onChange={(e) => setNewA(e.target.value)}
-            />
-            <button className="btn btn-primary btn-sm" onClick={() => void handleAddQa()}>
-              <Plus size={14} /> Adicionar
+
+          <div className="space-between">
+            <span className="kpi-meta">
+              Dica: parágrafos curtos com títulos facilitam encontrar a informação exata sem desperdiçar tokens.
+            </span>
+            <button
+              className="btn btn-primary"
+              disabled={busy}
+              onClick={() => void handleSaveDetailedProfile()}
+            >
+              <Save size={15} /> Salvar Base Privada
             </button>
           </div>
         </div>
+      )}
 
-        {qaList.length > 0 && (
-          <table className="table">
-            <thead>
-              <tr>
-                <th>Pergunta</th>
-                <th>Resposta</th>
-                <th>Usos</th>
-                <th></th>
-              </tr>
-            </thead>
-            <tbody>
-              {qaList.map((qa) => (
-                <tr key={qa.id}>
-                  <td>{qa.questionOriginal}</td>
-                  <td>{qa.answer}</td>
-                  <td>{qa.timesUsed}</td>
-                  <td>
-                    <button
-                      className="btn btn-sm"
-                      onClick={() => void getApi().deleteQaMemory(qa.id).then(load)}
-                    >
-                      <Trash2 size={13} />
-                    </button>
-                  </td>
+      {subTab === 'vault' && (
+        <div className="card stack">
+          <div className="space-between">
+            <div>
+              <h2 className="card-title" style={{ margin: 0 }}>
+                Documentos Pessoais e Endereço Protegidos
+              </h2>
+              <p className="kpi-meta" style={{ margin: '4px 0 0' }}>
+                Preenchidos localmente nos formulários de candidatura quando solicitados, sem depender da IA.
+              </p>
+            </div>
+            <button
+              className="btn btn-sm"
+              type="button"
+              onClick={() => setShowSensitiveDocs((s) => !s)}
+            >
+              {showSensitiveDocs ? <EyeOff size={14} /> : <Eye size={14} />}
+              {showSensitiveDocs ? 'Ocultar documentos' : 'Mostrar documentos'}
+            </button>
+          </div>
+
+          <div className="alert alert-success">
+            <Lock size={14} style={{ verticalAlign: 'middle', marginRight: 6 }} />
+            <strong>Proteção Windows DPAPI:</strong> armazenados criptografados fora do perfil JSON,{' '}
+            <strong>nunca enviados para a Groq</strong> e mascarados automaticamente nos registros e logs.
+          </div>
+
+          <div className="grid-3">
+            <div>
+              <label className="field-label">CPF</label>
+              <input
+                className="input"
+                type={showSensitiveDocs ? 'text' : 'password'}
+                placeholder="000.000.000-00"
+                value={vault.cpf}
+                onChange={(e) => setVault({ ...vault, cpf: e.target.value })}
+              />
+            </div>
+            <div>
+              <label className="field-label">RG</label>
+              <input
+                className="input"
+                type={showSensitiveDocs ? 'text' : 'password'}
+                value={vault.rg}
+                onChange={(e) => setVault({ ...vault, rg: e.target.value })}
+              />
+            </div>
+            <div>
+              <label className="field-label">Data de nascimento</label>
+              <input
+                className="input"
+                placeholder="DD/MM/AAAA"
+                value={vault.birthDate}
+                onChange={(e) => setVault({ ...vault, birthDate: e.target.value })}
+              />
+            </div>
+            <div>
+              <label className="field-label">Nacionalidade</label>
+              <input
+                className="input"
+                placeholder="Brasileira"
+                value={vault.nationality}
+                onChange={(e) => setVault({ ...vault, nationality: e.target.value })}
+              />
+            </div>
+            <div>
+              <label className="field-label">E-mail secundário</label>
+              <input
+                className="input"
+                value={vault.secondaryEmail}
+                onChange={(e) => setVault({ ...vault, secondaryEmail: e.target.value })}
+              />
+            </div>
+            <div>
+              <label className="field-label">Telefone secundário</label>
+              <input
+                className="input"
+                value={vault.secondaryPhone}
+                onChange={(e) => setVault({ ...vault, secondaryPhone: e.target.value })}
+              />
+            </div>
+          </div>
+
+          <h3 style={{ margin: '6px 0 0', fontSize: 14 }}>Endereço Residencial</h3>
+          <div className="grid-3">
+            <div>
+              <label className="field-label">CEP</label>
+              <input
+                className="input"
+                placeholder="00000-000"
+                value={vault.addressZip}
+                onChange={(e) => setVault({ ...vault, addressZip: e.target.value })}
+              />
+            </div>
+            <div>
+              <label className="field-label">Rua / Logradouro</label>
+              <input
+                className="input"
+                value={vault.addressStreet}
+                onChange={(e) => setVault({ ...vault, addressStreet: e.target.value })}
+              />
+            </div>
+            <div>
+              <label className="field-label">Número</label>
+              <input
+                className="input"
+                value={vault.addressNumber}
+                onChange={(e) => setVault({ ...vault, addressNumber: e.target.value })}
+              />
+            </div>
+            <div>
+              <label className="field-label">Complemento</label>
+              <input
+                className="input"
+                value={vault.addressComplement}
+                onChange={(e) => setVault({ ...vault, addressComplement: e.target.value })}
+              />
+            </div>
+            <div>
+              <label className="field-label">Bairro</label>
+              <input
+                className="input"
+                value={vault.addressDistrict}
+                onChange={(e) => setVault({ ...vault, addressDistrict: e.target.value })}
+              />
+            </div>
+            <div className="row" style={{ flexWrap: 'nowrap', gap: 8 }}>
+              <div style={{ flex: 2 }}>
+                <label className="field-label">Cidade</label>
+                <input
+                  className="input"
+                  value={vault.addressCity}
+                  onChange={(e) => setVault({ ...vault, addressCity: e.target.value })}
+                />
+              </div>
+              <div style={{ flex: 1 }}>
+                <label className="field-label">UF</label>
+                <input
+                  className="input"
+                  placeholder="SP"
+                  value={vault.addressState}
+                  onChange={(e) => setVault({ ...vault, addressState: e.target.value })}
+                />
+              </div>
+            </div>
+          </div>
+
+          <div className="grid-2">
+            <div>
+              <label className="field-label">Informações PcD (opcional)</label>
+              <input
+                className="input"
+                placeholder="Ex: Não se aplica"
+                value={vault.pcdInfo}
+                onChange={(e) => setVault({ ...vault, pcdInfo: e.target.value })}
+              />
+            </div>
+            <div>
+              <label className="field-label">Outros documentos (CNH, registro profissional, etc.)</label>
+              <input
+                className="input"
+                value={vault.otherDocuments}
+                onChange={(e) => setVault({ ...vault, otherDocuments: e.target.value })}
+              />
+            </div>
+          </div>
+
+          <div className="row" style={{ justifyContent: 'flex-end' }}>
+            <button className="btn btn-primary" disabled={busy} onClick={() => void handleSaveVault()}>
+              <Save size={15} /> Salvar Documentos Protegidos
+            </button>
+          </div>
+        </div>
+      )}
+
+      {subTab === 'qa' && (
+        <div className="card stack">
+          <h2 className="card-title">Memória de Perguntas e Respostas Reutilizáveis</h2>
+          <p className="kpi-meta" style={{ margin: '-6px 0 0' }}>
+            Respostas salvas aqui são reutilizadas automaticamente em formulários com a mesma pergunta, evitando chamar a IA.
+          </p>
+          <div className="grid-2">
+            <input
+              className="input"
+              placeholder="Pergunta recorrente (ex: Possui disponibilidade para viagens?)"
+              value={newQ}
+              onChange={(e) => setNewQ(e.target.value)}
+            />
+            <div className="row" style={{ flexWrap: 'nowrap' }}>
+              <input
+                className="input"
+                placeholder="Resposta padrão verificada"
+                value={newA}
+                onChange={(e) => setNewA(e.target.value)}
+              />
+              <button className="btn btn-primary btn-sm" onClick={() => void handleAddQa()}>
+                <Plus size={14} /> Adicionar
+              </button>
+            </div>
+          </div>
+
+          {qaList.length === 0 ? (
+            <div className="empty-state">Nenhuma resposta salva ainda.</div>
+          ) : (
+            <table className="table">
+              <thead>
+                <tr>
+                  <th>Pergunta</th>
+                  <th>Resposta</th>
+                  <th>Usos</th>
+                  <th></th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
-        )}
-      </div>
+              </thead>
+              <tbody>
+                {qaList.map((qa) => (
+                  <tr key={qa.id}>
+                    <td>{qa.questionOriginal}</td>
+                    <td>{qa.answer}</td>
+                    <td>{qa.timesUsed}</td>
+                    <td>
+                      <button
+                        className="btn btn-sm"
+                        onClick={() => void getApi().deleteQaMemory(qa.id).then(load)}
+                      >
+                        <Trash2 size={13} />
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
+      )}
     </div>
   );
 };

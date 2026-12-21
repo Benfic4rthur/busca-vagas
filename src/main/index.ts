@@ -130,11 +130,15 @@ function createWindow(repos: AppRepositories): BrowserWindow {
         win.hide();
       }
       if (settings.notificationsEnabled && Notification.isSupported()) {
-        new Notification({
+        const notif = new Notification({
           title: 'Busca Vagas continua em segundo plano',
-          body: 'O aplicativo foi minimizado para a bandeja do Windows. Clique no ícone para reabrir.',
-        }).show();
+          body: 'O aplicativo foi minimizado para a bandeja do Windows. Clique para reabrir.',
+        });
+        notif.on('click', () => showOrRecreateMainWindow());
+        notif.show();
       }
+    } else {
+      isQuitting = true;
     }
   });
 
@@ -244,7 +248,14 @@ async function bootstrap(): Promise<void> {
   const onDataUpdated = () => safeSendToWindow(IPC_CHANNELS.EVENT_DATA_UPDATED);
   const onNotify = (evt: NotificationEvent) => {
     if (!isQuitting && Notification.isSupported()) {
-      new Notification({ title: evt.title, body: evt.body }).show();
+      const notif = new Notification({ title: evt.title, body: evt.body });
+      notif.on('click', () => {
+        showOrRecreateMainWindow();
+        if (evt.navigateTo) {
+          safeSendToWindow(IPC_CHANNELS.EVENT_NAVIGATE, evt.navigateTo);
+        }
+      });
+      notif.show();
     }
   };
 

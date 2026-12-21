@@ -34,6 +34,10 @@ export function computeProfileApprovalHash(profile: ProfessionalProfile): string
     availability: profile.availability.trim(),
     resumeFilePath: profile.resumeFilePath,
     resumeFileName: profile.resumeFileName,
+    // Only included when present so approvals prepared before the EN resume existed stay valid.
+    ...(profile.resumeEnFilePath
+      ? { resumeEnFilePath: profile.resumeEnFilePath, resumeEnFileName: profile.resumeEnFileName }
+      : {}),
   });
 }
 

@@ -18,7 +18,10 @@ const STATUS_LABELS: Record<JobStatus, string> = {
   failed: 'Falhou',
 };
 
-export const JobsPage: React.FC<{ refreshTick: number }> = ({ refreshTick }) => {
+export const JobsPage: React.FC<{ refreshTick: number; embedded?: boolean }> = ({
+  refreshTick,
+  embedded = false,
+}) => {
   const [jobs, setJobs] = useState<JobRecord[]>([]);
   const [operationMode, setOperationMode] = useState<OperationMode>('assisted');
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -84,14 +87,16 @@ export const JobsPage: React.FC<{ refreshTick: number }> = ({ refreshTick }) => 
 
   return (
     <div className="stack">
-      <div className="page-header">
-        <div>
-          <h1 className="page-title">Vagas Encontradas</h1>
-          <p className="page-subtitle">
-            Oportunidades deduplicadas com pontuação de compatibilidade (0 a 100) e motivos de descarte.
-          </p>
+      {!embedded && (
+        <div className="page-header">
+          <div>
+            <h1 className="page-title">Vagas Encontradas</h1>
+            <p className="page-subtitle">
+              Oportunidades deduplicadas com pontuação de compatibilidade (0 a 100) e motivos de descarte.
+            </p>
+          </div>
         </div>
-      </div>
+      )}
 
       <div className="card row">
         <input
@@ -130,8 +135,13 @@ export const JobsPage: React.FC<{ refreshTick: number }> = ({ refreshTick }) => 
           <option value="vagas">Vagas.com.br</option>
           <option value="remotive">Remotive</option>
           <option value="gupy">Gupy</option>
+          <option value="infojobs">InfoJobs</option>
+          <option value="inhire">InHire</option>
           <option value="arbeitnow">Arbeitnow</option>
           <option value="corporate">Corporativas</option>
+          <option value="linkedin">LinkedIn</option>
+          <option value="indeed">Indeed</option>
+          <option value="glassdoor">Glassdoor</option>
         </select>
         <span className="kpi-meta">{jobs.length} vaga(s) exibida(s)</span>
       </div>

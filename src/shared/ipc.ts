@@ -20,6 +20,11 @@ export const IPC_CHANNELS = {
   PROFILE_IMPORT_RESUME_DIALOG: 'profile:import-resume-dialog',
   PROFILE_PARSE_WITH_AI: 'profile:parse-with-ai',
   PROFILE_REPROCESS_RESUME: 'profile:reprocess-resume',
+  PROFILE_IMPORT_RESUME_EN_DIALOG: 'profile:import-resume-en-dialog',
+  PROFILE_REMOVE_RESUME_EN: 'profile:remove-resume-en',
+  PROFILE_SAVE_DETAILED: 'profile:save-detailed',
+  VAULT_GET: 'vault:get',
+  VAULT_SAVE: 'vault:save',
   QA_LIST: 'qa:list',
   QA_SAVE: 'qa:save',
   QA_DELETE: 'qa:delete',
@@ -55,12 +60,25 @@ export const IPC_CHANNELS = {
   INTERVENTIONS_LIST: 'interventions:list',
   INTERVENTIONS_RESOLVE: 'interventions:resolve',
   INTERVENTIONS_DISMISS: 'interventions:dismiss',
+  APPLICATIONS_SET_OUTCOME: 'applications:set-outcome',
+
+  // Agent chat & permanent instructions
+  CHAT_LIST: 'chat:list',
+  CHAT_SEND: 'chat:send',
+  RULES_LIST: 'rules:list',
+  RULES_TOGGLE: 'rules:toggle',
+  RULES_DELETE: 'rules:delete',
 
   // Settings, Platforms, Logs, Tasks & Privacy
   SETTINGS_GET: 'settings:get',
   SETTINGS_SAVE: 'settings:save',
   PLATFORMS_LIST: 'platforms:list',
   PLATFORMS_SAVE: 'platforms:save',
+  EMAIL_CONFIG_GET: 'email:config-get',
+  EMAIL_CONFIG_SAVE: 'email:config-save',
+  EMAIL_TEST_CONNECTION: 'email:test-connection',
+  EMAIL_SYNC_NOW: 'email:sync-now',
+  EMAIL_EVENTS_LIST: 'email:events-list',
   LOGS_LIST: 'logs:list',
   TASKS_LIST: 'tasks:list',
   DATA_EXPORT: 'data:export',
@@ -70,7 +88,66 @@ export const IPC_CHANNELS = {
   EVENT_AGENT_STATUS: 'event:agent-status',
   EVENT_ACTIVITY_LOG: 'event:activity-log',
   EVENT_DATA_UPDATED: 'event:data-updated',
+  EVENT_NAVIGATE: 'event:navigate',
 } as const;
+
+export const DashboardFilterSchema = z
+  .object({
+    platform: z.string().max(40).optional(),
+    company: z.string().max(160).optional(),
+    role: z.string().max(160).optional(),
+    status: z.string().max(60).optional(),
+    periodDays: z.number().int().min(1).max(3650).optional(),
+  })
+  .strict()
+  .optional();
+
+export const SetOutcomeSchema = z
+  .object({
+    applicationId: z.string().min(1).max(120),
+    outcome: z.enum(['none', 'in_process', 'interview', 'offer', 'rejected', 'no_response', 'closed']),
+  })
+  .strict();
+
+export const ChatSendSchema = z
+  .object({
+    text: z.string().trim().min(1).max(2000),
+  })
+  .strict();
+
+export const RuleToggleSchema = z
+  .object({
+    id: z.string().min(1).max(120),
+    active: z.boolean(),
+  })
+  .strict();
+
+export const SaveDetailedProfileSchema = z
+  .object({
+    detailedProfile: z.string().max(40_000),
+  })
+  .strict();
+
+const VaultField = z.string().max(2000).optional();
+export const SaveVaultSchema = z
+  .object({
+    cpf: VaultField,
+    rg: VaultField,
+    birthDate: VaultField,
+    nationality: VaultField,
+    addressStreet: VaultField,
+    addressNumber: VaultField,
+    addressComplement: VaultField,
+    addressDistrict: VaultField,
+    addressCity: VaultField,
+    addressState: VaultField,
+    addressZip: VaultField,
+    secondaryEmail: VaultField,
+    secondaryPhone: VaultField,
+    pcdInfo: VaultField,
+    otherDocuments: z.string().max(5000).optional(),
+  })
+  .strict();
 
 export const AddGroqKeySchema = z.object({
   label: z.string().min(1).max(80),
@@ -183,6 +260,8 @@ export const SavePlatformSchema = z.object({
     'arbeitnow',
     'vagas',
     'gupy',
+    'infojobs',
+    'inhire',
     'corporate',
     'linkedin',
     'indeed',
@@ -313,6 +392,29 @@ const GroqTaskTypeEnum = z.enum([
   'unknown_form_interpretation',
   'problem_solving',
 ]);
+
+const noControlChars = (minLen: number, maxLen: number) =>
+  z
+    .string()
+    .min(minLen)
+    .max(maxLen)
+    .refine((v) => !/[\x00-\x1f\x7f]/.test(v), {
+      message: 'Caracteres de controle não são permitidos.',
+    });
+
+export const SaveEmailConfigSchema = z
+  .object({
+    enabled: z.boolean(),
+    provider: z.enum(['gmail', 'outlook', 'custom']),
+    host: noControlChars(0, 160).refine((v) => !/\s/.test(v.trim()), {
+      message: 'Host IMAP não pode conter espaços.',
+    }),
+    port: z.number().int().min(1).max(65535).default(993),
+    username: noControlChars(0, 200),
+    password: noControlChars(0, 300).optional(),
+    folder: noControlChars(1, 120).default('INBOX'),
+  })
+  .strict();
 
 export const SaveSettingsSchema = z.object({
   theme: z.enum(['light', 'dark', 'system']).optional(),

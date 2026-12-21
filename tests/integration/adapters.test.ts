@@ -4,6 +4,8 @@ import { GreenhouseAdapter } from '../../src/main/jobs/adapters/greenhouseAdapte
 import { LeverAdapter } from '../../src/main/jobs/adapters/leverAdapter';
 import { parseVagasSearchHtml } from '../../src/main/jobs/adapters/vagasAdapter';
 import { parseGupyCareerPageHtml } from '../../src/main/jobs/adapters/gupyAdapter';
+import { parseInfoJobsSearchHtml } from '../../src/main/jobs/adapters/infojobsAdapter';
+import { InHireAdapter, parseInHirePublicPagesPayload } from '../../src/main/jobs/adapters/inhireAdapter';
 import { parseJsonLdJobs } from '../../src/main/jobs/adapters/corporateAdapter';
 
 describe('Job Platform Adapters (Structured Parsing & Official Endpoints)', () => {
@@ -136,5 +138,80 @@ describe('Job Platform Adapters (Structured Parsing & Official Endpoints)', () =
     expect(jobs).toHaveLength(1);
     expect(jobs[0].company).toBe('CorpBrasil');
     expect(jobs[0].workMode).toBe('remote');
+  });
+
+  it('parses InfoJobs public listing HTML cleanly', () => {
+    const html = `
+      <div class="js_rowCard active">
+        <div id="vacancy12321574" data-id="12321574" class="js_cardLink" data-href="/vaga-de-desenvolvedor-full-stack-pleno__12321574.aspx">
+          <div hidden class="js_date" data-value="2026/12/19 10:26:00"></div>
+          <a href="/vaga-de-desenvolvedor-full-stack-pleno__12321574.aspx">
+            <h2 class="js_vacancyTitle">Desenvolvedor Full Stack Pleno</h2>
+          </a>
+          <a href="https://www.infojobs.com.br/empresa-tech-brasil__99.aspx">Tech Brasil</a>
+          <div class="mb-8">São Paulo - SP<span hidden class="js_divUserVagaDistance">, 0 Km</span></div>
+          <div class="d-inline-flex flex-wrap">
+            <div>R$ 8.500,00</div>
+            <div>Remoto</div>
+          </div>
+          <div class="text-medium">Vaga CLT para atuação com TypeScript e Node.js.</div>
+        </div>
+      </div>
+    `;
+    const jobs = parseInfoJobsSearchHtml(html);
+    expect(jobs).toHaveLength(1);
+    expect(jobs[0].platform).toBe('infojobs');
+    expect(jobs[0].externalId).toBe('infojobs:12321574');
+    expect(jobs[0].company).toBe('Tech Brasil');
+    expect(jobs[0].salaryText).toContain('R$ 8.500,00');
+    expect(jobs[0].workMode).toBe('remote');
+    expect(jobs[0].contractType).toBe('clt');
+  });
+
+  it('parses InHire public career page API response cleanly', async () => {
+    const payload = {
+      companyName: 'Acme Brasil',
+      jobsPage: [
+        {
+          jobId: 'ih-900',
+          displayName: 'Engenheiro Backend Node.js',
+          location: { city: 'Curitiba', state: 'PR', country: 'Brasil' },
+          workplaceType: 'remote',
+          employmentType: 'CLT',
+          description: '<p>TypeScript, Node.js e PostgreSQL. R$ 11.000</p>',
+          publishedAt: '2026-12-18T12:00:00Z',
+        },
+      ],
+    };
+    const direct = parseInHirePublicPagesPayload(payload, 'acmebrasil');
+    expect(direct).toHaveLength(1);
+    expect(direct[0].url).toBe('https://acmebrasil.inhire.app/vagas/ih-900');
+
+    const mockFetch: typeof fetch = async (_url, init) => {
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      expect(headers['X-Tenant']).toBe('acmebrasil');
+      return new Response(JSON.stringify(payload), { status: 200 });
+    };
+    const adapter = new InHireAdapter();
+    const res = await adapter.search(
+      { terms: ['Node.js'], locations: ['Brasil'], workModes: ['remote'], maxResults: 10 },
+      {
+        config: {
+          id: 'inhire',
+          name: 'InHire',
+          enabled: true,
+          allowAutonomous: false,
+          capabilityStatus: 'assisted_only',
+          notes: '',
+          targets: ['acmebrasil.inhire.app'],
+          maxResultsPerRun: 10,
+        },
+        authToken: null,
+        fetchImpl: mockFetch,
+      }
+    );
+    expect(res.jobs).toHaveLength(1);
+    expect(res.jobs[0].company).toBe('Acme Brasil');
+    expect(res.jobs[0].salaryText).toContain('R$ 11.000');
   });
 });

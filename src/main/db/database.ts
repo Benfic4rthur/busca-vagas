@@ -82,7 +82,8 @@ export class SqliteDatabase {
     // so an app update can never lose the user's data (keys, profile, history).
     const pending = MIGRATIONS.filter((m) => !applied.has(m.version));
     if (pending.length > 0 && applied.size > 0 && !this.isMemoryOnly && fs.existsSync(this.dbPath)) {
-      const currentVersion = Math.max(...Array.from(applied));
+      // Named after the last schema version fully in place before the first pending migration.
+      const currentVersion = Math.min(...pending.map((m) => m.version)) - 1;
       const backupPath = `${this.dbPath}.bak-v${currentVersion}`;
       try {
         if (!fs.existsSync(backupPath)) fs.copyFileSync(this.dbPath, backupPath);

@@ -1,6 +1,11 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { AlertTriangle, CheckCircle2, ExternalLink, Send, X } from 'lucide-react';
-import type { ApplicationRecord, ApplicationStatus, OperationMode } from '../../shared/types';
+import type {
+  ApplicationOutcome,
+  ApplicationRecord,
+  ApplicationStatus,
+  OperationMode,
+} from '../../shared/types';
 import { getApi } from '../lib/api';
 
 const APP_STATUS_LABELS: Record<ApplicationStatus, string> = {
@@ -14,7 +19,21 @@ const APP_STATUS_LABELS: Record<ApplicationStatus, string> = {
   cancelled: 'Cancelada',
 };
 
-export const ApplicationsPage: React.FC<{ refreshTick: number }> = ({ refreshTick }) => {
+const OUTCOME_OPTIONS: Array<{ value: ApplicationOutcome; label: string }> = [
+  { value: 'none', label: 'Sem retorno ainda' },
+  { value: 'in_process', label: 'Em processo' },
+  { value: 'interview', label: 'Entrevista' },
+  { value: 'offer', label: 'Proposta recebida' },
+  { value: 'rejected', label: 'Recusada' },
+  { value: 'no_response', label: 'Sem resposta' },
+  { value: 'closed', label: 'Vaga encerrada' },
+];
+
+export const ApplicationsPage: React.FC<{
+  refreshTick: number;
+  embedded?: boolean;
+  onlyNeedsAction?: boolean;
+}> = ({ refreshTick, embedded = false, onlyNeedsAction = false }) => {
   const [apps, setApps] = useState<ApplicationRecord[]>([]);
   const [operationMode, setOperationMode] = useState<OperationMode>('assisted');
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -79,27 +98,50 @@ export const ApplicationsPage: React.FC<{ refreshTick: number }> = ({ refreshTic
     }
   };
 
+  const handleOutcomeChange = async (appId: string, outcome: ApplicationOutcome) => {
+    setMessage(null);
+    try {
+      await getApi().setApplicationOutcome(appId, outcome);
+      await load();
+      setMessage('Andamento do processo seletivo atualizado.');
+    } catch (err) {
+      setMessage(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const visibleApps = onlyNeedsAction
+    ? apps.filter(
+        (a) =>
+          a.status === 'awaiting_approval' ||
+          a.status === 'submission_pending_verification' ||
+          a.status === 'awaiting_intervention'
+      )
+    : apps;
+
   return (
     <div className="stack">
-      <div className="page-header">
-        <div>
-          <h1 className="page-title">Candidaturas e Aprovações</h1>
-          <p className="page-subtitle">
-            Acompanhe candidaturas preparadas no modo assistido, aprove envios e confira evidências registradas.
-          </p>
+      {!embedded && (
+        <div className="page-header">
+          <div>
+            <h1 className="page-title">Candidaturas e Aprovações</h1>
+            <p className="page-subtitle">
+              Acompanhe candidaturas preparadas ou enviadas, atualize o retorno dos processos e confira evidências.
+            </p>
+          </div>
         </div>
-      </div>
+      )}
 
       {message && <div className="alert">{message}</div>}
 
-      {apps.length === 0 ? (
+      {visibleApps.length === 0 ? (
         <div className="card empty-state">
-          Nenhuma candidatura preparada ou enviada ainda. Selecione uma vaga compatível em{' '}
-          <strong>Vagas</strong> e clique em <strong>Preparar candidatura</strong>.
+          {onlyNeedsAction
+            ? 'Nenhuma candidatura aguardando aprovação ou verificação de envio.'
+            : 'Nenhuma candidatura preparada ou enviada ainda. Selecione uma vaga compatível na aba Vagas ou inicie o agente.'}
         </div>
       ) : (
         <div className="stack">
-          {apps.map((app) => (
+          {visibleApps.map((app) => (
             <div key={app.id} className="card stack">
               <div className="space-between">
                 <div>
@@ -107,25 +149,45 @@ export const ApplicationsPage: React.FC<{ refreshTick: number }> = ({ refreshTic
                     {app.jobTitle} — {app.company}
                   </h3>
                   <div className="kpi-meta">
-                    Plataforma: {app.platform} · Modo: {app.mode} · Atualizado em{' '}
-                    {new Date(app.updatedAt).toLocaleString('pt-BR')}
+                    Plataforma: {app.platform} · Modo: {app.mode}
+                    {app.resumeLanguage ? ` · Currículo ${app.resumeLanguage.toUpperCase()}` : ''} ·
+                    Atualizado em {new Date(app.updatedAt).toLocaleString('pt-BR')}
                   </div>
                 </div>
-                <span
-                  className={`tag ${
-                    app.status === 'confirmed'
-                      ? 'tag-success'
-                      : app.status === 'awaiting_approval' ||
-                          app.status === 'awaiting_intervention' ||
-                          app.status === 'submission_pending_verification'
-                        ? 'tag-warning'
-                        : app.status === 'failed'
-                          ? 'tag-danger'
-                          : ''
-                  }`}
-                >
-                  {APP_STATUS_LABELS[app.status]}
-                </span>
+                <div className="row">
+                  {app.status === 'confirmed' && (
+                    <select
+                      className="select"
+                      style={{ width: 'auto', minWidth: 165, padding: '4px 8px', fontSize: 12.5 }}
+                      value={app.outcome}
+                      onChange={(e) =>
+                        void handleOutcomeChange(app.id, e.target.value as ApplicationOutcome)
+                      }
+                      title="Andamento do processo seletivo"
+                    >
+                      {OUTCOME_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                  <span
+                    className={`tag ${
+                      app.status === 'confirmed'
+                        ? 'tag-success'
+                        : app.status === 'awaiting_approval' ||
+                            app.status === 'awaiting_intervention' ||
+                            app.status === 'submission_pending_verification'
+                          ? 'tag-warning'
+                          : app.status === 'failed'
+                            ? 'tag-danger'
+                            : ''
+                    }`}
+                  >
+                    {APP_STATUS_LABELS[app.status]}
+                  </span>
+                </div>
               </div>
 
               {app.errorMessage && <div className="alert alert-danger">{app.errorMessage}</div>}

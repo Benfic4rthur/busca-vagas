@@ -4,10 +4,17 @@ import {
   AddGroqKeySchema,
   AddGroqKeysBatchSchema,
   ApproveSubmitSchema,
+  ChatSendSchema,
+  DashboardFilterSchema,
+  RuleToggleSchema,
+  SaveDetailedProfileSchema,
+  SaveVaultSchema,
+  SetOutcomeSchema,
   IdSchema,
   IPC_CHANNELS,
   JobsFilterSchema,
   ResolveInterventionSchema,
+  SaveEmailConfigSchema,
   SaveGroqModelLimitSchema,
   SavePlatformSchema,
   SaveProfileSchema,
@@ -33,7 +40,9 @@ export function registerIpcHandlers(deps: {
   const { repos, groq, orchestrator, getWindow } = deps;
 
   // Dashboard & Agent
-  ipcMain.handle(IPC_CHANNELS.DASHBOARD_GET, () => repos.getDashboardMetrics());
+  ipcMain.handle(IPC_CHANNELS.DASHBOARD_GET, (_, rawFilter: unknown) =>
+    repos.getDashboardMetrics(DashboardFilterSchema.parse(rawFilter ?? undefined) ?? {})
+  );
   ipcMain.handle(IPC_CHANNELS.AGENT_STATUS, () => orchestrator.getStatus());
   ipcMain.handle(IPC_CHANNELS.AGENT_START, () => orchestrator.start());
   ipcMain.handle(IPC_CHANNELS.AGENT_PAUSE, () => orchestrator.pause());
@@ -99,6 +108,51 @@ export function registerIpcHandlers(deps: {
     const imported = await orchestrator.profileService.importResumeFile(res.filePaths[0]);
     return { cancelled: false, ...imported };
   });
+  ipcMain.handle(IPC_CHANNELS.PROFILE_IMPORT_RESUME_EN_DIALOG, async () => {
+    const win = getWindow();
+    const res = await dialog.showOpenDialog(win ?? undefined!, {
+      title: 'Selecionar currículo em inglês (PDF ou DOCX)',
+      properties: ['openFile'],
+      filters: [{ name: 'Currículos', extensions: ['pdf', 'docx', 'txt'] }],
+    });
+    if (res.canceled || res.filePaths.length === 0) {
+      return { cancelled: true };
+    }
+    const imported = await orchestrator.profileService.importEnglishResumeFile(res.filePaths[0]);
+    return { cancelled: false, ...imported };
+  });
+  ipcMain.handle(IPC_CHANNELS.PROFILE_REMOVE_RESUME_EN, () => orchestrator.profileService.removeEnglishResume());
+  ipcMain.handle(IPC_CHANNELS.PROFILE_SAVE_DETAILED, (_, raw: unknown) => {
+    const data = SaveDetailedProfileSchema.parse(raw);
+    return orchestrator.profileService.saveDetailedProfile(data.detailedProfile);
+  });
+
+  // Protected personal documents (encrypted locally; never sent to the AI)
+  ipcMain.handle(IPC_CHANNELS.VAULT_GET, () => repos.getPersonalVault());
+  ipcMain.handle(IPC_CHANNELS.VAULT_SAVE, (_, raw: unknown) => {
+    const patch = SaveVaultSchema.parse(raw);
+    const saved = repos.savePersonalVault(patch);
+    repos.addLog('info', 'profile', 'Documentos e endereço protegidos atualizados (valores não registrados no histórico).');
+    return saved;
+  });
+
+  // Agent chat & permanent rules
+  ipcMain.handle(IPC_CHANNELS.CHAT_LIST, () => orchestrator.chat.list());
+  ipcMain.handle(IPC_CHANNELS.CHAT_SEND, (_, raw: unknown) => {
+    const data = ChatSendSchema.parse(raw);
+    return orchestrator.chat.send(data.text);
+  });
+  ipcMain.handle(IPC_CHANNELS.RULES_LIST, () => repos.listAgentRules());
+  ipcMain.handle(IPC_CHANNELS.RULES_TOGGLE, (_, raw: unknown) => {
+    const data = RuleToggleSchema.parse(raw);
+    repos.setAgentRuleActive(data.id, data.active);
+    return repos.listAgentRules();
+  });
+  ipcMain.handle(IPC_CHANNELS.RULES_DELETE, (_, rawId: unknown) => {
+    repos.deleteAgentRule(IdSchema.parse(rawId));
+    return repos.listAgentRules();
+  });
+
   ipcMain.handle(IPC_CHANNELS.PROFILE_PARSE_WITH_AI, () =>
     orchestrator.profileService.structureProfileWithAi()
   );
@@ -193,6 +247,12 @@ export function registerIpcHandlers(deps: {
 
   // Applications & Interventions
   ipcMain.handle(IPC_CHANNELS.APPLICATIONS_LIST, () => repos.listApplications());
+  ipcMain.handle(IPC_CHANNELS.APPLICATIONS_SET_OUTCOME, (_, raw: unknown) => {
+    const data = SetOutcomeSchema.parse(raw);
+    const updated = repos.setApplicationOutcome(data.applicationId, data.outcome);
+    if (!updated) throw new Error('Candidatura não encontrada.');
+    return updated;
+  });
   ipcMain.handle(IPC_CHANNELS.INTERVENTIONS_LIST, () => repos.listInterventions());
   ipcMain.handle(IPC_CHANNELS.INTERVENTIONS_RESOLVE, (_, raw: unknown) => {
     const data = ResolveInterventionSchema.parse(raw);
@@ -217,15 +277,8 @@ export function registerIpcHandlers(deps: {
           }
         }
       } else {
-        const settings = repos.getSettings();
-        const existingApp = repos.getApplicationByJobId(resolved.jobId);
-        const canResumePrepare =
-          settings.operationMode !== 'manual' &&
-          existingApp?.status !== 'confirmed' &&
-          existingApp?.status !== 'submission_pending_verification';
-        if (canResumePrepare) {
-          orchestrator.taskQueue.enqueue('prepare_application', { jobId: resolved.jobId });
-        }
+        // Keeps the job's original authorization (autonomous vs assisted) when resuming.
+        orchestrator.resumeAfterIntervention(resolved.jobId, resolved.reason);
       }
     }
     return resolved;
@@ -247,6 +300,23 @@ export function registerIpcHandlers(deps: {
     const { authToken, ...rest } = data;
     return repos.savePlatform(data.id, rest, authToken);
   });
+
+  // Authorized E-mail Monitoring (IMAP)
+  ipcMain.handle(IPC_CHANNELS.EMAIL_CONFIG_GET, () => orchestrator.emailMonitor.getConfig());
+  ipcMain.handle(IPC_CHANNELS.EMAIL_CONFIG_SAVE, (_, raw: unknown) => {
+    const data = SaveEmailConfigSchema.parse(raw);
+    const saved = orchestrator.emailMonitor.saveConfig(data);
+    repos.addLog(
+      'info',
+      'email',
+      `Monitoramento de e-mails ${saved.enabled ? 'ativado' : 'desativado'} (${saved.provider}: ${saved.host || 'não definido'}).`
+    );
+    return saved;
+  });
+  ipcMain.handle(IPC_CHANNELS.EMAIL_TEST_CONNECTION, () => orchestrator.emailMonitor.testConnection());
+  ipcMain.handle(IPC_CHANNELS.EMAIL_SYNC_NOW, () => orchestrator.syncEmailsNow());
+  ipcMain.handle(IPC_CHANNELS.EMAIL_EVENTS_LIST, () => repos.listEmailMonitorEvents(50));
+
   ipcMain.handle(IPC_CHANNELS.LOGS_LIST, () => repos.listLogs(300));
   ipcMain.handle(IPC_CHANNELS.TASKS_LIST, () => repos.listTasks(200));
 

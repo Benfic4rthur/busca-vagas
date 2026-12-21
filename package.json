@@ -1,7 +1,7 @@
 {
   "name": "busca-vagas",
   "productName": "Busca Vagas",
-  "version": "1.1.1",
+  "version": "1.2.0",
   "description": "Agente inteligente desktop para Windows 10/11 de busca ativa, análise de compatibilidade e candidatura assistida/autônoma a vagas usando Groq AI e Playwright.",
   "author": "Arthur Benfica",
   "license": "MIT",

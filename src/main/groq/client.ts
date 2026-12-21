@@ -3,6 +3,11 @@ import { classifyGroqModel, isChatCompletionModel } from './modelCatalog';
 
 export const GROQ_BASE_URL = 'https://api.groq.com/openai/v1';
 
+/** Groq documents `reasoning_effort` low/medium/high only for openai/gpt-oss-20b and -120b. */
+export function supportsReasoningEffort(modelId: string): boolean {
+  return /^openai\/gpt-oss-(20b|120b)$/i.test(modelId.trim());
+}
+
 export interface GroqRateLimitHeaders {
   limitRequests: number | null;
   remainingRequests: number | null;
@@ -293,6 +298,8 @@ export class GroqClient {
     maxTokens?: number;
     jsonMode?: boolean;
     timeoutMs?: number;
+    /** Only sent to GPT-OSS models (the only ones documented to accept low/medium/high). */
+    reasoningEffort?: 'low' | 'medium' | 'high';
   }): Promise<GroqChatResponse> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), params.timeoutMs ?? 45000);
@@ -305,6 +312,9 @@ export class GroqClient {
       };
       if (params.jsonMode) {
         payload.response_format = { type: 'json_object' };
+      }
+      if (params.reasoningEffort && supportsReasoningEffort(params.model)) {
+        payload.reasoning_effort = params.reasoningEffort;
       }
 
       const res = await this.fetchImpl(`${this.baseUrl}/chat/completions`, {
