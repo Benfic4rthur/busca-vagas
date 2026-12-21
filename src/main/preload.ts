@@ -25,6 +25,7 @@ import type {
   ProfessionalProfile,
   PurgeResult,
   QaMemoryItem,
+  ResumeImportReport,
   TaskRecord,
 } from '../shared/types';
 
@@ -51,8 +52,22 @@ export interface BuscaVagasBridge {
 
   getProfile: () => Promise<ProfessionalProfile>;
   saveProfile: (patch: Partial<ProfessionalProfile>) => Promise<ProfessionalProfile>;
-  importResumeDialog: () => Promise<{ cancelled: boolean; profile?: ProfessionalProfile; extractedChars?: number }>;
-  parseProfileWithAi: () => Promise<{ profile: ProfessionalProfile; modelUsed: string }>;
+  importResumeDialog: () => Promise<{
+    cancelled: boolean;
+    profile?: ProfessionalProfile;
+    extractedChars?: number;
+    report?: ResumeImportReport;
+  }>;
+  parseProfileWithAi: () => Promise<{
+    profile: ProfessionalProfile;
+    modelUsed: string;
+    report: ResumeImportReport;
+  }>;
+  reprocessResume: () => Promise<{
+    profile: ProfessionalProfile;
+    modelUsed: string;
+    report: ResumeImportReport;
+  }>;
 
   listQaMemory: () => Promise<QaMemoryItem[]>;
   saveQaMemory: (input: {
@@ -87,6 +102,7 @@ export interface BuscaVagasBridge {
     planTier?: GroqPlanTier;
     allowPaidUsage?: boolean;
   }) => Promise<GroqApiKeyRecord | null>;
+  splitGroqOrganizations: () => Promise<{ movedCount: number; keys: GroqApiKeyRecord[] }>;
   validateGroqKey: (id: string) => Promise<{ valid: boolean; models: GroqModelInfo[]; error: string | null }>;
   toggleGroqKey: (id: string, isActive: boolean) => Promise<{ ok: boolean }>;
   deleteGroqKey: (id: string) => Promise<{ ok: boolean }>;
@@ -168,6 +184,7 @@ const api: BuscaVagasBridge = {
   saveProfile: (patch) => ipcRenderer.invoke(IPC_CHANNELS.PROFILE_SAVE, patch),
   importResumeDialog: () => ipcRenderer.invoke(IPC_CHANNELS.PROFILE_IMPORT_RESUME_DIALOG),
   parseProfileWithAi: () => ipcRenderer.invoke(IPC_CHANNELS.PROFILE_PARSE_WITH_AI),
+  reprocessResume: () => ipcRenderer.invoke(IPC_CHANNELS.PROFILE_REPROCESS_RESUME),
 
   listQaMemory: () => ipcRenderer.invoke(IPC_CHANNELS.QA_LIST),
   saveQaMemory: (input) => ipcRenderer.invoke(IPC_CHANNELS.QA_SAVE, input),
@@ -177,6 +194,7 @@ const api: BuscaVagasBridge = {
   addGroqKey: (input) => ipcRenderer.invoke(IPC_CHANNELS.GROQ_ADD_KEY, input),
   addGroqKeysBatch: (items) => ipcRenderer.invoke(IPC_CHANNELS.GROQ_ADD_KEYS_BATCH, { items }),
   updateGroqKeyMeta: (input) => ipcRenderer.invoke(IPC_CHANNELS.GROQ_UPDATE_KEY_META, input),
+  splitGroqOrganizations: () => ipcRenderer.invoke(IPC_CHANNELS.GROQ_SPLIT_ORGANIZATIONS),
   validateGroqKey: (id) => ipcRenderer.invoke(IPC_CHANNELS.GROQ_VALIDATE_KEY, id),
   toggleGroqKey: (id, isActive) => ipcRenderer.invoke(IPC_CHANNELS.GROQ_TOGGLE_KEY, { id, isActive }),
   deleteGroqKey: (id) => ipcRenderer.invoke(IPC_CHANNELS.GROQ_DELETE_KEY, id),

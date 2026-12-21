@@ -14,8 +14,11 @@ extraResources:
     to: assets/icon.png
   - from: build/tray.png
     to: assets/tray.png
+  - from: build/tray@2x.png
+    to: assets/tray@2x.png
   - from: build/icon.ico
     to: assets/icon.ico
+afterPack: scripts/after-pack.cjs
 asar: true
 asarUnpack:
   - node_modules/sql.js/dist/sql-wasm.wasm
@@ -35,5 +38,8 @@ nsis:
   createStartMenuShortcut: true
   shortcutName: Busca Vagas
   uninstallDisplayName: Busca Vagas
+  installerIcon: build/icon.ico
+  uninstallerIcon: build/icon.ico
+  installerHeaderIcon: build/icon.ico
   language: 1046
   deleteAppDataOnUninstall: false

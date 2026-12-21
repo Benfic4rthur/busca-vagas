@@ -83,7 +83,9 @@ function showOrRecreateMainWindow(): void {
 }
 
 function createWindow(repos: AppRepositories): BrowserWindow {
-  const iconPath = resolveAssetPath('icon.png');
+  // On Windows the multi-size .ico keeps the title bar and taskbar crisp at every DPI.
+  const icoPath = process.platform === 'win32' ? resolveAssetPath('icon.ico') : '';
+  const iconPath = icoPath && fs.existsSync(icoPath) ? icoPath : resolveAssetPath('icon.png');
   const win = new BrowserWindow({
     width: 1320,
     height: 840,

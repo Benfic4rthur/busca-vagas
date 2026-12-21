@@ -19,6 +19,7 @@ export const IPC_CHANNELS = {
   PROFILE_SAVE: 'profile:save',
   PROFILE_IMPORT_RESUME_DIALOG: 'profile:import-resume-dialog',
   PROFILE_PARSE_WITH_AI: 'profile:parse-with-ai',
+  PROFILE_REPROCESS_RESUME: 'profile:reprocess-resume',
   QA_LIST: 'qa:list',
   QA_SAVE: 'qa:save',
   QA_DELETE: 'qa:delete',
@@ -28,6 +29,7 @@ export const IPC_CHANNELS = {
   GROQ_ADD_KEY: 'groq:add-key',
   GROQ_ADD_KEYS_BATCH: 'groq:add-keys-batch',
   GROQ_UPDATE_KEY_META: 'groq:update-key-meta',
+  GROQ_SPLIT_ORGANIZATIONS: 'groq:split-organizations',
   GROQ_VALIDATE_KEY: 'groq:validate-key',
   GROQ_TOGGLE_KEY: 'groq:toggle-key',
   GROQ_DELETE_KEY: 'groq:delete-key',
@@ -87,7 +89,8 @@ export const AddGroqKeysBatchSchema = z.object({
 export const UpdateGroqKeyMetaSchema = z.object({
   id: z.string().min(1).max(120),
   label: z.string().min(1).max(80).optional(),
-  orgGroup: z.string().min(1).max(80).optional(),
+  // Empty organization = "own independent organization" (generated from the key label).
+  orgGroup: z.string().max(80).optional(),
   projectGroup: z.string().min(1).max(80).optional(),
   planTier: z.enum(['free', 'paid']).optional(),
   allowPaidUsage: z.boolean().optional(),
@@ -240,6 +243,17 @@ const LanguageItemSchema = z
   })
   .strict();
 
+const ProjectItemSchema = z
+  .object({
+    id: z.string().min(1).max(120),
+    name: z.string().max(160),
+    subtitle: z.string().max(200),
+    description: z.string().max(4000),
+    technologies: z.array(z.string().max(80)).max(40),
+    url: z.string().max(300),
+  })
+  .strict();
+
 /**
  * Strict allowlist schema for renderer PROFILE_SAVE IPC.
  * Deliberately excludes server-managed fields (id, updatedAt, resumeFilePath,
@@ -265,6 +279,7 @@ export const SaveProfileSchema = z
     education: z.array(EducationItemSchema).max(30).optional(),
     languages: z.array(LanguageItemSchema).max(30).optional(),
     certifications: z.array(z.string().max(200)).max(50).optional(),
+    projects: z.array(ProjectItemSchema).max(50).optional(),
     desiredRoles: z.array(z.string().max(120)).max(50).optional(),
     desiredSalaryMin: z.number().min(0).max(10_000_000).nullable().optional(),
     desiredSalaryCurrency: z.enum(['BRL', 'USD', 'EUR', 'GBP']).optional(),

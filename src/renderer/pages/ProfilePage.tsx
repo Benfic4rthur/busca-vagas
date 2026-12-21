@@ -1,68 +1,26 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { FileUp, Plus, Save, Sparkles, Trash2 } from 'lucide-react';
+import { FileUp, Plus, RefreshCw, Save, Sparkles, Trash2 } from 'lucide-react';
 import type {
   ContractType,
   EducationItem,
   ExperienceItem,
   LanguageItem,
   ProfessionalProfile,
+  ProjectItem,
   QaMemoryItem,
+  ResumeImportReport,
   WorkMode,
 } from '../../shared/types';
 import { getApi } from '../lib/api';
 
-type CsvFieldKey =
-  | 'skills'
-  | 'certifications'
-  | 'desiredRoles'
-  | 'desiredLocations'
-  | 'targetCompanies'
-  | 'excludedCompanies'
-  | 'mandatoryKeywords'
-  | 'excludedKeywords';
-
-const CSV_FIELDS: CsvFieldKey[] = [
-  'skills',
-  'certifications',
-  'desiredRoles',
-  'desiredLocations',
-  'targetCompanies',
-  'excludedCompanies',
-  'mandatoryKeywords',
-  'excludedKeywords',
-];
-
-export function parseCsvList(text: string): string[] {
-  return Array.from(
-    new Set(
-      text
-        .split(',')
-        .map((s) => s.trim())
-        .filter(Boolean)
-    )
-  );
-}
-
-function buildCsvDrafts(profile: ProfessionalProfile): Record<CsvFieldKey, string> {
-  return {
-    skills: profile.skills.join(', '),
-    certifications: profile.certifications.join(', '),
-    desiredRoles: profile.desiredRoles.join(', '),
-    desiredLocations: profile.desiredLocations.join(', '),
-    targetCompanies: profile.targetCompanies.join(', '),
-    excludedCompanies: profile.excludedCompanies.join(', '),
-    mandatoryKeywords: profile.mandatoryKeywords.join(', '),
-    excludedKeywords: profile.excludedKeywords.join(', '),
-  };
-}
-
-function buildExpSkillDrafts(experiences: ExperienceItem[]): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const exp of experiences) {
-    out[exp.id] = exp.skills.join(', ');
-  }
-  return out;
-}
+import {
+  buildProfileSavePayload,
+  describeImportReport,
+  hydrateProfileForm,
+  parseCsvList,
+  parseLineList,
+  type CsvFieldKey,
+} from './profileForm';
 
 function createLocalId(prefix: string): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -75,16 +33,22 @@ export const ProfilePage: React.FC = () => {
   const [profile, setProfile] = useState<ProfessionalProfile | null>(null);
   const [csvDrafts, setCsvDrafts] = useState<Record<CsvFieldKey, string> | null>(null);
   const [expSkillDrafts, setExpSkillDrafts] = useState<Record<string, string>>({});
+  const [projectTechDrafts, setProjectTechDrafts] = useState<Record<string, string>>({});
+  const [certDraft, setCertDraft] = useState('');
   const [qaList, setQaList] = useState<QaMemoryItem[]>([]);
   const [newQ, setNewQ] = useState('');
   const [newA, setNewA] = useState('');
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
+  const [lastReport, setLastReport] = useState<ResumeImportReport | null>(null);
 
-  const hydrateProfile = useCallback((p: ProfessionalProfile) => {
+  const hydrateProfile = useCallback((raw: ProfessionalProfile) => {
+    const { profile: p, drafts } = hydrateProfileForm(raw);
     setProfile(p);
-    setCsvDrafts(buildCsvDrafts(p));
-    setExpSkillDrafts(buildExpSkillDrafts(p.experiences));
+    setCsvDrafts(drafts.csvDrafts);
+    setExpSkillDrafts(drafts.expSkillDrafts);
+    setProjectTechDrafts(drafts.projectTechDrafts);
+    setCertDraft(drafts.certDraft);
   }, []);
 
   const load = useCallback(async () => {
@@ -208,6 +172,38 @@ export const ProfilePage: React.FC = () => {
     );
   };
 
+  const addProject = () => {
+    const newItem: ProjectItem = {
+      id: createLocalId('proj'),
+      name: '',
+      subtitle: '',
+      description: '',
+      technologies: [],
+      url: '',
+    };
+    updateField('projects', [...profile.projects, newItem]);
+    setProjectTechDrafts((prev) => ({ ...prev, [newItem.id]: '' }));
+  };
+
+  const updateProject = (id: string, patch: Partial<ProjectItem>) => {
+    updateField(
+      'projects',
+      profile.projects.map((p) => (p.id === id ? { ...p, ...patch } : p))
+    );
+  };
+
+  const removeProject = (id: string) => {
+    updateField(
+      'projects',
+      profile.projects.filter((p) => p.id !== id)
+    );
+    setProjectTechDrafts((prev) => {
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+  };
+
   const handleImportResume = async () => {
     setBusy(true);
     setFeedback(null);
@@ -215,8 +211,9 @@ export const ProfilePage: React.FC = () => {
       const res = await getApi().importResumeDialog();
       if (!res.cancelled && res.profile) {
         hydrateProfile(res.profile);
+        setLastReport(res.report ?? null);
         setFeedback(
-          `Currículo "${res.profile.resumeFileName}" importado localmente (${res.extractedChars} caracteres). Clique em "Estruturar com IA" para preencher todos os campos automaticamente.`
+          `Currículo "${res.profile.resumeFileName}" importado localmente (${res.extractedChars} caracteres). ${describeImportReport(res.report)} Use "Estruturar com IA" para refinar os campos.`
         );
       }
     } catch (err) {
@@ -232,7 +229,27 @@ export const ProfilePage: React.FC = () => {
     try {
       const res = await getApi().parseProfileWithAi();
       hydrateProfile(res.profile);
-      setFeedback(`Perfil estruturado com sucesso pelo modelo ${res.modelUsed}. Revise e salve.`);
+      setLastReport(res.report);
+      setFeedback(
+        `${res.modelUsed ? `Perfil estruturado com IA (${res.modelUsed}).` : 'Perfil estruturado pelo leitor local.'} ${describeImportReport(res.report)} Revise e salve.`
+      );
+    } catch (err) {
+      setFeedback(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleReprocess = async () => {
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const res = await getApi().reprocessResume();
+      hydrateProfile(res.profile);
+      setLastReport(res.report);
+      setFeedback(
+        `Currículo reprocessado localmente, sem consumir tokens. Dados digitados por você foram mantidos. ${describeImportReport(res.report)}`
+      );
     } catch (err) {
       setFeedback(err instanceof Error ? err.message : String(err));
     } finally {
@@ -244,69 +261,13 @@ export const ProfilePage: React.FC = () => {
     setBusy(true);
     setFeedback(null);
     try {
-      // Flush all pending CSV text drafts on save (never drop typed text)
-      const flushedLists: Partial<Record<CsvFieldKey, string[]>> = {};
-      for (const key of CSV_FIELDS) {
-        flushedLists[key] = parseCsvList(csvDrafts[key]);
-      }
-
-      const normalizedExperiences: ExperienceItem[] = profile.experiences
-        .map((exp) => ({
-          ...exp,
-          company: exp.company.trim(),
-          role: exp.role.trim(),
-          startDate: exp.startDate.trim(),
-          endDate: exp.current ? '' : exp.endDate.trim(),
-          description: exp.description.trim(),
-          skills: parseCsvList(expSkillDrafts[exp.id] ?? exp.skills.join(', ')),
-        }))
-        .filter((exp) => exp.company || exp.role || exp.description);
-
-      const normalizedEducation: EducationItem[] = profile.education
-        .map((ed) => ({
-          ...ed,
-          institution: ed.institution.trim(),
-          degree: ed.degree.trim(),
-          field: ed.field.trim(),
-          startDate: ed.startDate.trim(),
-          endDate: ed.endDate.trim(),
-        }))
-        .filter((ed) => ed.institution || ed.degree || ed.field);
-
-      const normalizedLanguages: LanguageItem[] = profile.languages
-        .map((l) => ({ language: l.language.trim(), level: l.level }))
-        .filter((l) => l.language.length > 0);
-
-      // Strict allowlist payload (never sends server-managed resume paths or metadata)
-      const payload = {
-        fullName: profile.fullName.trim(),
-        email: profile.email.trim(),
-        phone: profile.phone.trim(),
-        location: profile.location.trim(),
-        linkedinUrl: profile.linkedinUrl.trim(),
-        portfolioUrl: profile.portfolioUrl.trim(),
-        githubUrl: profile.githubUrl.trim(),
-        headline: profile.headline.trim(),
-        summary: profile.summary.trim(),
-        seniority: profile.seniority,
-        yearsOfExperience: Number(profile.yearsOfExperience) || 0,
-        skills: flushedLists.skills ?? profile.skills,
-        experiences: normalizedExperiences,
-        education: normalizedEducation,
-        languages: normalizedLanguages,
-        certifications: flushedLists.certifications ?? profile.certifications,
-        desiredRoles: flushedLists.desiredRoles ?? profile.desiredRoles,
-        desiredSalaryMin: profile.desiredSalaryMin,
-        desiredSalaryCurrency: profile.desiredSalaryCurrency,
-        desiredLocations: flushedLists.desiredLocations ?? profile.desiredLocations,
-        workModes: profile.workModes,
-        contractTypes: profile.contractTypes,
-        availability: profile.availability.trim(),
-        targetCompanies: flushedLists.targetCompanies ?? profile.targetCompanies,
-        excludedCompanies: flushedLists.excludedCompanies ?? profile.excludedCompanies,
-        excludedKeywords: flushedLists.excludedKeywords ?? profile.excludedKeywords,
-        mandatoryKeywords: flushedLists.mandatoryKeywords ?? profile.mandatoryKeywords,
-      };
+      // Same pure builder used by the tests: flushes every text draft (never drops typed text)
+      const payload = buildProfileSavePayload(profile, {
+        csvDrafts,
+        expSkillDrafts,
+        projectTechDrafts,
+        certDraft,
+      });
 
       const saved = await getApi().saveProfile(payload);
       hydrateProfile(saved);
@@ -341,6 +302,14 @@ export const ProfilePage: React.FC = () => {
           </button>
           <button
             className="btn"
+            disabled={busy || !profile.resumeRawText}
+            title="Lê novamente o currículo já importado (sem gastar tokens) e completa as seções que faltam, sem apagar o que você digitou."
+            onClick={() => void handleReprocess()}
+          >
+            <RefreshCw size={15} /> Reprocessar currículo
+          </button>
+          <button
+            className="btn"
             disabled={busy || !profile.resumeFileName}
             onClick={() => void handleStructureAi()}
           >
@@ -353,6 +322,37 @@ export const ProfilePage: React.FC = () => {
       </div>
 
       {feedback && <div className="alert">{feedback}</div>}
+
+      {lastReport && (
+        <div className={`alert ${lastReport.incompleteSections.length > 0 ? 'alert-warning' : 'alert-success'}`}>
+          <strong>Resultado da leitura do currículo</strong>
+          <table className="table" style={{ marginTop: 8 }}>
+            <thead>
+              <tr>
+                <th>Seção</th>
+                <th>No currículo</th>
+                <th>Antes</th>
+                <th>Agora</th>
+                <th>Situação</th>
+              </tr>
+            </thead>
+            <tbody>
+              {lastReport.sections.map((s) => (
+                <tr key={s.section}>
+                  <td>{s.label}</td>
+                  <td>{s.foundInResume}</td>
+                  <td>{s.before}</td>
+                  <td>{s.after}</td>
+                  <td>
+                    {s.complete ? 'Completa' : 'Incompleta'}
+                    {s.note ? ` — ${s.note}` : ''}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
 
       {profile.resumeFileName && (
         <div className="alert alert-success">
@@ -486,13 +486,14 @@ export const ProfilePage: React.FC = () => {
             />
           </div>
           <div>
-            <label className="field-label">Certificações (separadas por vírgula)</label>
-            <input
-              className="input"
-              placeholder="AWS Solutions Architect, Scrum Master"
-              value={csvDrafts.certifications}
-              onChange={(e) => handleCsvChange('certifications', e.target.value)}
-              onBlur={() => commitCsvField('certifications')}
+            <label className="field-label">Certificações e cursos (uma por linha)</label>
+            <textarea
+              className="textarea"
+              rows={Math.min(8, Math.max(3, profile.certifications.length + 1))}
+              placeholder={'AWS Solutions Architect | Amazon\nScrum Master | Scrum.org'}
+              value={certDraft}
+              onChange={(e) => setCertDraft(e.target.value)}
+              onBlur={() => updateField('certifications', parseLineList(certDraft))}
             />
           </div>
         </div>
@@ -605,6 +606,98 @@ export const ProfilePage: React.FC = () => {
                   className="textarea"
                   value={exp.description}
                   onChange={(e) => updateExperience(exp.id, { description: e.target.value })}
+                />
+              </div>
+            </div>
+          ))
+        )}
+      </div>
+
+      {/* Projetos */}
+      <div className="card stack">
+        <div className="space-between">
+          <h2 className="card-title" style={{ margin: 0 }}>
+            Projetos
+          </h2>
+          <button className="btn btn-sm" type="button" onClick={addProject}>
+            <Plus size={14} /> Adicionar Projeto
+          </button>
+        </div>
+
+        {profile.projects.length === 0 ? (
+          <div className="empty-state">
+            Nenhum projeto cadastrado. Importe um currículo ou clique em &ldquo;Adicionar Projeto&rdquo;.
+          </div>
+        ) : (
+          profile.projects.map((proj) => (
+            <div
+              key={proj.id}
+              style={{
+                border: '1px solid var(--border)',
+                borderRadius: 8,
+                padding: 12,
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 10,
+              }}
+            >
+              <div className="grid-3">
+                <div>
+                  <label className="field-label">Nome do projeto</label>
+                  <input
+                    className="input"
+                    placeholder="Ex: Sistema de gestão"
+                    value={proj.name}
+                    onChange={(e) => updateProject(proj.id, { name: e.target.value })}
+                  />
+                </div>
+                <div>
+                  <label className="field-label">Subtítulo / tipo</label>
+                  <input
+                    className="input"
+                    placeholder="Ex: Backend de pagamentos"
+                    value={proj.subtitle}
+                    onChange={(e) => updateProject(proj.id, { subtitle: e.target.value })}
+                  />
+                </div>
+                <div className="row" style={{ alignItems: 'flex-end', justifyContent: 'flex-end' }}>
+                  <button className="btn btn-sm" type="button" onClick={() => removeProject(proj.id)}>
+                    <Trash2 size={13} /> Remover
+                  </button>
+                </div>
+              </div>
+              <div className="grid-2">
+                <div>
+                  <label className="field-label">Tecnologias (vírgula)</label>
+                  <input
+                    className="input"
+                    value={projectTechDrafts[proj.id] ?? proj.technologies.join(', ')}
+                    onChange={(e) =>
+                      setProjectTechDrafts((prev) => ({ ...prev, [proj.id]: e.target.value }))
+                    }
+                    onBlur={() => {
+                      const parsed = parseCsvList(projectTechDrafts[proj.id] ?? '');
+                      updateProject(proj.id, { technologies: parsed });
+                      setProjectTechDrafts((prev) => ({ ...prev, [proj.id]: parsed.join(', ') }));
+                    }}
+                  />
+                </div>
+                <div>
+                  <label className="field-label">Link (opcional)</label>
+                  <input
+                    className="input"
+                    placeholder="https://github.com/..."
+                    value={proj.url}
+                    onChange={(e) => updateProject(proj.id, { url: e.target.value })}
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="field-label">Descrição</label>
+                <textarea
+                  className="textarea"
+                  value={proj.description}
+                  onChange={(e) => updateProject(proj.id, { description: e.target.value })}
                 />
               </div>
             </div>

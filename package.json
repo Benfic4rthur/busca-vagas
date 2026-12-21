@@ -1,7 +1,7 @@
 {
   "name": "busca-vagas",
   "productName": "Busca Vagas",
-  "version": "1.0.0",
+  "version": "1.1.1",
   "description": "Agente inteligente desktop para Windows 10/11 de busca ativa, análise de compatibilidade e candidatura assistida/autônoma a vagas usando Groq AI e Playwright.",
   "author": "Arthur Benfica",
   "license": "MIT",
@@ -17,7 +17,8 @@
     "test:integration": "vitest run tests/integration",
     "test:e2e": "vitest run tests/e2e",
     "start": "npm run build && electron .",
-    "pack:win": "npm run build && electron-builder --win nsis --x64"
+    "icons": "node scripts/generate-icons.mjs",
+    "pack:win": "npm run icons && npm run build && electron-builder --win nsis --x64"
   },
   "dependencies": {
     "cheerio": "^1.0.0",
@@ -39,6 +40,7 @@
     "electron": "^34.2.0",
     "electron-builder": "^25.1.8",
     "esbuild": "^0.24.2",
+    "rcedit": "^4.0.1",
     "typescript": "^5.7.2",
     "vite": "^6.0.7",
     "vitest": "^2.1.8"

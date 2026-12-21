@@ -1,7 +1,145 @@
+import type { Database } from 'sql.js';
+
 export interface Migration {
   version: number;
   name: string;
   sql: string;
+  /** Optional data migration executed after `sql`, inside the same transaction. */
+  run?: (db: Database) => void;
+}
+
+/** Organization names used as shared defaults by older versions of the app. */
+export const LEGACY_SHARED_ORG_GROUPS = ['org-principal', 'default', ''];
+
+export function slugifyOrgName(text: string): string {
+  return text
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 60);
+}
+
+/**
+ * Picks a unique, readable organization identifier derived from a key label
+ * (e.g. "chave 1" -> "org-chave-1"), never colliding with `taken`.
+ */
+export function buildUniqueOrgName(label: string, fallbackId: string, taken: Set<string>): string {
+  const slug = slugifyOrgName(label);
+  const base = slug ? `org-${slug}` : `org-${slugifyOrgName(fallbackId).slice(0, 8) || 'conta'}`;
+  let candidate = base;
+  let suffix = 2;
+  while (taken.has(candidate) || LEGACY_SHARED_ORG_GROUPS.includes(candidate)) {
+    candidate = `${base}-${suffix++}`;
+  }
+  taken.add(candidate);
+  return candidate;
+}
+
+function queryRows(db: Database, sql: string, params: (string | number | null)[] = []) {
+  const stmt = db.prepare(sql);
+  const rows: Record<string, unknown>[] = [];
+  try {
+    stmt.bind(params);
+    while (stmt.step()) rows.push(stmt.getAsObject());
+  } finally {
+    stmt.free();
+  }
+  return rows;
+}
+
+function execParams(db: Database, sql: string, params: (string | number | null)[]): void {
+  const stmt = db.prepare(sql);
+  try {
+    stmt.run(params);
+  } finally {
+    stmt.free();
+  }
+}
+
+/**
+ * Splits keys stored under the legacy shared organization names ("org-principal" / "default")
+ * into one independent organization per key. Older versions grouped every key into
+ * "org-principal" by default, which made distinct Groq accounts share a single quota ceiling.
+ * Encrypted key material is never touched. Usage history is re-attributed per key and the
+ * mixed (unreliable) quota snapshots of the legacy group are discarded so that each
+ * organization starts tracking its own confirmed limits.
+ */
+export function splitLegacySharedOrganizations(db: Database, nowIso = new Date().toISOString()): number {
+  const placeholders = LEGACY_SHARED_ORG_GROUPS.map(() => '?').join(',');
+  const legacyKeys = queryRows(
+    db,
+    `SELECT id, label, org_group FROM groq_keys WHERE org_group IN (${placeholders}) ORDER BY created_at ASC`,
+    LEGACY_SHARED_ORG_GROUPS
+  );
+  if (legacyKeys.length === 0) return 0;
+
+  const taken = new Set(
+    queryRows(db, 'SELECT DISTINCT org_group FROM groq_keys').map((r) => String(r.org_group))
+  );
+  const legacyGroups = new Set(legacyKeys.map((k) => String(k.org_group)));
+  const renamed: Array<{ from: string; to: string }> = [];
+
+  for (const key of legacyKeys) {
+    const nextOrg = buildUniqueOrgName(String(key.label ?? ''), String(key.id), taken);
+    execParams(db, `UPDATE groq_keys SET org_group = ?, org_source = 'auto' WHERE id = ?`, [
+      nextOrg,
+      String(key.id),
+    ]);
+    execParams(db, 'UPDATE groq_usage SET org_group = ? WHERE key_id = ?', [nextOrg, String(key.id)]);
+    renamed.push({ from: String(key.org_group), to: nextOrg });
+  }
+
+  for (const group of legacyGroups) {
+    const stillUsed = queryRows(db, 'SELECT 1 FROM groq_keys WHERE org_group = ? LIMIT 1', [group]);
+    if (stillUsed.length > 0) continue;
+    execParams(db, 'DELETE FROM groq_quotas WHERE org_group = ?', [group]);
+
+    // Org-scoped custom limits configured for the legacy shared group are replicated per new org.
+    const limits = queryRows(db, 'SELECT * FROM groq_model_limits WHERE org_group = ?', [group]);
+    for (const lim of limits) {
+      for (const r of renamed.filter((x) => x.from === group)) {
+        const proj = lim.project_group ? String(lim.project_group) : null;
+        const scopeKey = proj ? `org:${r.to}:proj:${proj}` : `org:${r.to}`;
+        execParams(
+          db,
+          `INSERT OR IGNORE INTO groq_model_limits
+             (id, scope_key, org_group, project_group, model_id, tpm, tpd, rpm, rpd, itpm, otpm, is_paid_model, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            `${String(lim.id)}-${r.to}`.slice(0, 120),
+            scopeKey,
+            r.to,
+            proj,
+            String(lim.model_id),
+            (lim.tpm as number | null) ?? null,
+            (lim.tpd as number | null) ?? null,
+            (lim.rpm as number | null) ?? null,
+            (lim.rpd as number | null) ?? null,
+            (lim.itpm as number | null) ?? null,
+            (lim.otpm as number | null) ?? null,
+            Number(lim.is_paid_model ?? 0),
+            nowIso,
+          ]
+        );
+      }
+    }
+    execParams(db, 'DELETE FROM groq_model_limits WHERE org_group = ?', [group]);
+  }
+
+  execParams(
+    db,
+    `INSERT INTO activity_logs (id, level, module, platform, message, details_json, created_at)
+     VALUES (?, 'info', 'groq', NULL, ?, ?, ?)`,
+    [
+      `migration-split-orgs-${nowIso}`,
+      `${renamed.length} chave(s) Groq do agrupamento legado foram separadas em organizações independentes (editáveis em APIs & Modelos).`,
+      JSON.stringify({ renamed }),
+      nowIso,
+    ]
+  );
+  return renamed.length;
 }
 
 export const MIGRATIONS: Migration[] = [
@@ -273,5 +411,13 @@ export const MIGRATIONS: Migration[] = [
       ALTER TABLE groq_quotas ADD COLUMN rpd_unreconciled_requests INTEGER NOT NULL DEFAULT 0;
       ALTER TABLE groq_quotas ADD COLUMN tpm_unreconciled_tokens INTEGER NOT NULL DEFAULT 0;
     `,
+  },
+  {
+    version: 5,
+    name: 'groq_split_legacy_shared_organizations',
+    sql: '',
+    run: (db) => {
+      splitLegacySharedOrganizations(db);
+    },
   },
 ];

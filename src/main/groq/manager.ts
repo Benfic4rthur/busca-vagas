@@ -25,11 +25,14 @@ import {
   inferTaskType,
 } from './modelCatalog';
 import { GroqQuotaTracker } from './quotaTracker';
+import { buildUniqueOrgName, LEGACY_SHARED_ORG_GROUPS } from '../db/migrations';
 
 export class GroqQuotaExhaustedError extends Error {
   constructor(
     message: string,
-    public readonly resumeAt: string
+    public readonly resumeAt: string,
+    /** Human-readable reason per organization/model explaining why the task must wait. */
+    public readonly reasons: string[] = []
   ) {
     super(message);
     this.name = 'GroqQuotaExhaustedError';
@@ -110,9 +113,10 @@ export class GroqManager {
     }
   ): Promise<{ key: GroqApiKeyRecord; models: GroqModelInfo[]; error: string | null }> {
     const trimmedOrg = orgGroup.trim();
-    const cleanedOrg = trimmedOrg || 'default';
-    const inferredOrgSource: GroqOrgSource =
-      options?.orgSource ?? (!trimmedOrg || cleanedOrg === 'default' ? 'auto' : 'manual');
+    const needsOwnOrg = !trimmedOrg || trimmedOrg === 'default';
+    // Every key belongs to its own organization unless the user explicitly groups it.
+    const cleanedOrg = needsOwnOrg ? this.generateUniqueOrgName(label) : trimmedOrg;
+    const inferredOrgSource: GroqOrgSource = needsOwnOrg ? 'auto' : options?.orgSource ?? 'manual';
     const record = this.repos.addGroqKey(label, cleanedOrg, rawApiKey, {
       projectGroup: options?.projectGroup?.trim() || 'default',
       orgSource: inferredOrgSource,
@@ -138,16 +142,15 @@ export class GroqManager {
     const processItem = async (item: BatchGroqKeyItemInput) => {
       const label = item.label.trim();
       const trimmedOrg = item.orgGroup.trim();
-      const orgGroup = trimmedOrg || 'default';
+      const orgGroup = trimmedOrg && trimmedOrg !== 'default' ? trimmedOrg : '';
       const projectGroup = item.projectGroup?.trim() || 'default';
-      const orgSource: GroqOrgSource =
-        item.orgSource ?? (!trimmedOrg || orgGroup === 'default' ? 'auto' : 'manual');
+      const orgSource: GroqOrgSource = orgGroup ? item.orgSource ?? 'manual' : 'auto';
       const rawKey = item.apiKey.trim();
 
       if (!label || rawKey.length < 10) {
         return {
           label: label || '(sem nome)',
-          orgGroup,
+          orgGroup: orgGroup || '(própria)',
           projectGroup,
           key: null,
           valid: false,
@@ -175,7 +178,7 @@ export class GroqManager {
       } catch (err) {
         return {
           label,
-          orgGroup,
+          orgGroup: orgGroup || '(própria)',
           projectGroup,
           key: null,
           valid: false,
@@ -214,10 +217,36 @@ export class GroqManager {
       allowPaidUsage?: boolean;
     }
   ): GroqApiKeyRecord | null {
+    const before = this.repos.getGroqKeyById(keyId);
+    let requestedOrg = patch.orgGroup?.trim();
+    let orgSource: GroqOrgSource | undefined;
+    if (requestedOrg !== undefined && before) {
+      if (!requestedOrg || requestedOrg === 'default') {
+        // Clearing the organization means "own organization": never stay in a shared one.
+        // A new independent org is generated when the current one is a legacy shared name OR
+        // is used by any other key (including custom groupings typed by the user).
+        const sharedWithOthers = this.repos
+          .listGroqKeys()
+          .some((k) => k.id !== keyId && k.orgGroup === before.orgGroup);
+        requestedOrg =
+          LEGACY_SHARED_ORG_GROUPS.includes(before.orgGroup) || sharedWithOthers
+            ? this.generateUniqueOrgName(patch.label ?? before.label)
+            : before.orgGroup;
+        orgSource = 'auto';
+      } else {
+        orgSource = 'manual';
+      }
+    }
+    const orgChanged = requestedOrg !== undefined && before !== null && requestedOrg !== before.orgGroup;
     const updated = this.repos.updateGroqKeyMeta(keyId, {
       ...patch,
-      orgSource: patch.orgGroup !== undefined ? 'manual' : undefined,
+      orgGroup: requestedOrg,
+      orgSource: orgChanged ? orgSource : undefined,
     });
+    if (updated && before && orgChanged) {
+      this.repos.reassignGroqUsageOrg(keyId, updated.orgGroup);
+      this.repos.clearGroqQuotaSnapshots(before.orgGroup);
+    }
     if (updated) {
       this.repos.addLog(
         'info',
@@ -226,6 +255,50 @@ export class GroqManager {
       );
     }
     return updated;
+  }
+
+  /** Generates an organization name derived from the label that no other key uses yet. */
+  generateUniqueOrgName(label: string): string {
+    const taken = new Set(this.repos.listGroqKeys().map((k) => k.orgGroup));
+    return buildUniqueOrgName(label, `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`, taken);
+  }
+
+  /**
+   * Moves every key that shares an organization with another key into its own independent
+   * organization (the user confirmed each key always comes from a different Groq account).
+   * Encrypted key material is untouched; returns the number of keys moved.
+   */
+  splitSharedOrganizations(): { movedCount: number; keys: GroqApiKeyRecord[] } {
+    const keys = this.repos.listGroqKeys();
+    const byOrg = new Map<string, GroqApiKeyRecord[]>();
+    for (const k of keys) {
+      const list = byOrg.get(k.orgGroup) ?? [];
+      list.push(k);
+      byOrg.set(k.orgGroup, list);
+    }
+    const taken = new Set(keys.map((k) => k.orgGroup));
+    let movedCount = 0;
+    for (const [org, orgKeys] of byOrg) {
+      const isLegacy = LEGACY_SHARED_ORG_GROUPS.includes(org);
+      if (orgKeys.length < 2 && !isLegacy) continue;
+      // Keep the first key in a manually named org; legacy shared names are always replaced.
+      const toMove = isLegacy ? orgKeys : orgKeys.slice(1);
+      for (const k of toMove) {
+        const nextOrg = buildUniqueOrgName(k.label, k.id, taken);
+        this.repos.updateGroqKeyMeta(k.id, { orgGroup: nextOrg, orgSource: 'auto' });
+        this.repos.reassignGroqUsageOrg(k.id, nextOrg);
+        movedCount += 1;
+      }
+      if (isLegacy || toMove.length > 0) this.repos.clearGroqQuotaSnapshots(org);
+    }
+    if (movedCount > 0) {
+      this.repos.addLog(
+        'info',
+        'groq',
+        `${movedCount} chave(s) Groq movidas para organizações independentes (uma organização por chave).`
+      );
+    }
+    return { movedCount, keys: this.repos.listGroqKeys() };
   }
 
   private applyDetectedIdentity(
@@ -692,6 +765,73 @@ export class GroqManager {
     ]);
   }
 
+  /** Monotonic usage sequence per organization / key, used for round-robin tie-breaking. */
+  private usageSeq = 0;
+  private readonly lastUsedSeqByOrg = new Map<string, number>();
+  private readonly lastUsedSeqByKey = new Map<string, number>();
+
+  private markOrgUsed(key: GroqApiKeyRecord): void {
+    this.usageSeq += 1;
+    this.lastUsedSeqByOrg.set(key.orgGroup, this.usageSeq);
+    this.lastUsedSeqByKey.set(key.id, this.usageSeq);
+  }
+
+  /** Width of a headroom band: organizations within the same 5% band count as "equal capacity". */
+  static readonly HEADROOM_BAND = 0.05;
+
+  /** Maps a headroom score (-1 = cooling down, 0..1 = remaining ratio) to an integer band. */
+  static headroomBand(score: number): number {
+    if (!Number.isFinite(score)) return score > 0 ? Number.MAX_SAFE_INTEGER : -Number.MAX_SAFE_INTEGER;
+    // The tiny epsilon keeps exact band edges (0.95, 0.9 ...) stable against float noise.
+    return Math.floor(score / GroqManager.HEADROOM_BAND + 1e-9);
+  }
+
+  /**
+   * Orders keys for a model. Each key gets a fixed sort tuple, so the ordering is a strict
+   * total order (transitive and deterministic, unlike an "|a-b| < epsilon" comparator):
+   *   1. headroom band, highest first (organizations with clearly more capacity go first);
+   *   2. least recently used organization (round-robin among equal-capacity organizations);
+   *   3. least recently used key;
+   *   4. raw headroom score, highest first;
+   *   5. creation date, then id (stable final tie-break).
+   */
+  rankKeysForModel(keys: GroqApiKeyRecord[], modelId: string): GroqApiKeyRecord[] {
+    const scored = keys.map((k) => {
+      const score = this.quotaTracker.computeHeadroomScore(k.orgGroup, modelId, k.projectGroup);
+      return {
+        key: k,
+        score: Number.isNaN(score) ? -1 : score,
+        band: GroqManager.headroomBand(Number.isNaN(score) ? -1 : score),
+        orgSeq: this.lastUsedSeqByOrg.get(k.orgGroup) ?? 0,
+        keySeq: this.lastUsedSeqByKey.get(k.id) ?? 0,
+      };
+    });
+    scored.sort(
+      (a, b) =>
+        b.band - a.band ||
+        a.orgSeq - b.orgSeq ||
+        a.keySeq - b.keySeq ||
+        b.score - a.score ||
+        a.key.createdAt.localeCompare(b.key.createdAt) ||
+        a.key.id.localeCompare(b.key.id)
+    );
+    return scored.map((s) => s.key);
+  }
+
+  private describeWaitReason(
+    orgGroup: string,
+    modelId: string,
+    dimensions: string[],
+    waitUntilMs: number | null
+  ): string {
+    const dims = dimensions.length > 0 ? dimensions.join(', ') : 'cota';
+    const until =
+      waitUntilMs !== null && Number.isFinite(waitUntilMs)
+        ? ` até ${new Date(waitUntilMs).toISOString()}`
+        : '';
+    return `org "${orgGroup}" / ${modelId}: limite ${dims}${until}`;
+  }
+
   /**
    * Executes a chat completion with intelligent model selection, organization-level quota control,
    * pre-flight token reservation & reconciliation, strict paid-call prevention, and automatic failover.
@@ -747,6 +887,7 @@ export class GroqManager {
     let lastNonQuotaError: string | null = null;
     let blockedByPaidPolicy = false;
     let skippedInadequateReasons: string[] = [];
+    const waitReasons: string[] = [];
 
     // Track (org, project, model) pairs already evaluated/blocked in this call so we never
     // discard sibling projects of the same org when computing individual recovery times,
@@ -798,12 +939,9 @@ export class GroqManager {
         continue;
       }
 
-      // Rank candidate keys by organization + project headroom so load spreads naturally across distinct orgs/projects
-      const rankedKeys = [...eligibleKeys].sort((a, b) => {
-        const scoreA = this.quotaTracker.computeHeadroomScore(a.orgGroup, modelId, a.projectGroup);
-        const scoreB = this.quotaTracker.computeHeadroomScore(b.orgGroup, modelId, b.projectGroup);
-        return scoreB - scoreA;
-      });
+      // Rank candidate keys by organization + project headroom so load spreads naturally across
+      // distinct orgs/projects; organizations with (near) equal headroom rotate in round-robin order.
+      const rankedKeys = this.rankKeysForModel(eligibleKeys, modelId);
 
       for (const key of rankedKeys) {
         if (billingBlockedOrgs.has(key.orgGroup)) continue;
@@ -822,6 +960,14 @@ export class GroqManager {
 
         if (!reservation.reserved || !reservation.reservationId) {
           evaluatedBlockedProjectModel.add(projPairKey);
+          waitReasons.push(
+            this.describeWaitReason(
+              key.orgGroup,
+              modelId,
+              reservation.blockedDimensions ?? (reservation.blockedBy ? [reservation.blockedBy] : []),
+              reservation.waitUntilMs
+            )
+          );
           if (reservation.waitUntilMs !== null) {
             earliestResumeMs =
               earliestResumeMs === null
@@ -843,6 +989,9 @@ export class GroqManager {
           this.quotaTracker.releaseReservation(reservation.reservationId);
           continue;
         }
+
+        // Mark the org/key as used right away so concurrent tasks rotate to the next organization.
+        this.markOrgUsed(key);
 
         let reconciled = false;
         try {
@@ -903,6 +1052,14 @@ export class GroqManager {
                 dimension: err.rateLimitDimension,
               });
               reconciled = true;
+              waitReasons.push(
+                this.describeWaitReason(
+                  key.orgGroup,
+                  modelId,
+                  [`429 ${err.rateLimitDimension}`],
+                  Date.parse(recoveryIso)
+                )
+              );
               const recMs = Date.parse(recoveryIso);
               if (Number.isFinite(recMs)) {
                 earliestResumeMs =
@@ -981,9 +1138,18 @@ export class GroqManager {
 
     if (earliestResumeMs !== null) {
       const resumeIso = new Date(earliestResumeMs).toISOString();
+      const uniqueReasons = Array.from(new Set(waitReasons));
+      const orgCount = new Set(authorizedKeys.map((k) => k.orgGroup)).size;
+      this.repos.addLog(
+        'warn',
+        'groq',
+        `Tarefa "${params.taskName}" aguardando cota: todas as ${orgCount} organização(ões) e modelos alternativos autorizados estão no limite. Retomada prevista para ${resumeIso}.`,
+        { details: { resumeAt: resumeIso, reasons: uniqueReasons.slice(0, 40) } }
+      );
       throw new GroqQuotaExhaustedError(
-        `Todas as cotas Groq disponíveis foram temporariamente esgotadas. Retomada prevista para ${resumeIso}.`,
-        resumeIso
+        `Todas as cotas Groq disponíveis (${orgCount} organização(ões), modelos alternativos incluídos) foram temporariamente esgotadas. Retomada prevista para ${resumeIso}.`,
+        resumeIso,
+        uniqueReasons
       );
     }
 

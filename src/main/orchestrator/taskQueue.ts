@@ -240,17 +240,22 @@ export class PersistentTaskQueue {
       if (err instanceof GroqQuotaExhaustedError) {
         // Quota exhaustion is NOT an error attempt: preserve attempts counter and pause cleanly
         const autoResume = this.repos.getSettings().autoResumeAfterQuota;
+        const reasonSummary =
+          err.reasons.length > 0
+            ? ` Motivo: ${err.reasons.slice(0, 3).join('; ')}${err.reasons.length > 3 ? ` (+${err.reasons.length - 3})` : ''}.`
+            : '';
         this.repos.updateTaskStatus(task.id, 'paused_quota', {
           attempts: task.attempts,
           nextRunAt: err.resumeAt,
-          lastError: err.message,
+          lastError: `${err.message}${reasonSummary}`.slice(0, 1000),
         });
         this.repos.addLog(
           'warn',
           'queue',
           autoResume
             ? `Tarefa "${task.type}" pausada por cota Groq. Retomada automática agendada para ${err.resumeAt}.`
-            : `Tarefa "${task.type}" pausada por cota Groq (retomada automática desativada; aguardando liberação manual).`
+            : `Tarefa "${task.type}" pausada por cota Groq (retomada automática desativada; aguardando liberação manual).`,
+          { details: { reasons: err.reasons } }
         );
       } else if (err instanceof GroqPaidCallsBlockedError) {
         // Paid calls blocked by policy: NEVER retry automatically; fail immediately

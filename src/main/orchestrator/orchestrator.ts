@@ -74,6 +74,18 @@ export class JobAgentOrchestrator extends EventEmitter {
 
     this.registerTaskHandlers();
     this.taskQueue.recoverOnStartup();
+
+    // One-time local reprocess of resumes imported by older versions (fills sections that the
+    // old single truncated AI call dropped). Never blocks startup; manual data is preserved.
+    try {
+      this.profileService.reprocessStoredResumeOnce();
+    } catch (err) {
+      this.repos.addLog(
+        'warn',
+        'profile',
+        `Não foi possível reprocessar o currículo salvo: ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
   }
 
   private registerTaskHandlers(): void {

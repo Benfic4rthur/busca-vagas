@@ -78,11 +78,25 @@ export class SqliteDatabase {
     const appliedRows = this.all<{ version: number }>('SELECT version FROM schema_migrations');
     const applied = new Set(appliedRows.map((r) => r.version));
 
+    // Before upgrading an existing database, keep a one-off backup copy of the previous schema
+    // so an app update can never lose the user's data (keys, profile, history).
+    const pending = MIGRATIONS.filter((m) => !applied.has(m.version));
+    if (pending.length > 0 && applied.size > 0 && !this.isMemoryOnly && fs.existsSync(this.dbPath)) {
+      const currentVersion = Math.max(...Array.from(applied));
+      const backupPath = `${this.dbPath}.bak-v${currentVersion}`;
+      try {
+        if (!fs.existsSync(backupPath)) fs.copyFileSync(this.dbPath, backupPath);
+      } catch {
+        // Backup is best-effort; migrations remain transactional.
+      }
+    }
+
     for (const migration of MIGRATIONS) {
       if (applied.has(migration.version)) continue;
       db.run('BEGIN TRANSACTION;');
       try {
-        db.exec(migration.sql);
+        if (migration.sql.trim()) db.exec(migration.sql);
+        migration.run?.(db);
         const stmt = db.prepare(
           'INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)'
         );

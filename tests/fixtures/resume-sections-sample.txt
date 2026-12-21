@@ -1,0 +1,63 @@
+Maria Exemplo da Silva
+Desenvolvedora Full Stack
+maria.exemplo@example.com | (11) 98765-4321 | Campinas, SP
+LinkedIn: linkedin.com/in/maria-exemplo
+GitHub: github.com/maria-exemplo
+Portfólio: mariaexemplo.dev
+RESUMO PROFISSIONAL
+Desenvolvedora Full Stack com trajetória em tecnologia desde 2009 e experiência com React desde
+2019. Atuação corporativa em Java Web, Angular e Python. Desenvolvimento de produtos com React,
+TypeScript, Node.js e APIs REST.
+HABILIDADES TÉCNICAS
+Front-end: React, TypeScript, JavaScript, Next.js, Angular, HTML5, CSS3
+Back-end: Node.js, Express.js, Java, Spring, APIs REST, Python, C#
+Dados: PostgreSQL, MySQL, SQLite, MongoDB, Elasticsearch,
+Firebase, Supabase
+Ferramentas: Git, GitHub Actions, Cypress, JUnit, Vite, Docker
+EXPERIÊNCIA PROFISSIONAL
+Desenvolvedora Full Stack Independente | Produtos Próprios | 01/2020 - Atual
+- Desenvolvo produtos com React, TypeScript e Node.js, incluindo APIs REST com Express,
+autenticação, pagamentos e persistência com PostgreSQL e SQLite.
+- Publiquei produtos como ALFA e BETA, com integrações e testes.
+Full Stack Developer | Consultoria Exemplo | 03/2024 - 09/2026
+- Implementei regras de negócio com Elasticsearch para clientes do setor público.
+- Atuei com Angular e TypeScript integrando o backend a modelos de IA, tratando estados,
+erros e histórico.
+- Desenvolvi soluções de gestão documental com Python.
+Analista de Sistemas (Java Web) | Empresa Fiscal Exemplo | 03/2023 - 03/2024
+- Mantive aplicações Java Web e utilizei Cypress em testes.
+Desenvolvedora Java Júnior | Sistemas Exemplo | 10/2021 - 03/2023
+- Implementei integrações com bancos relacionais em CRM legado Java e utilizei JUnit.
+Analista de Suporte Sênior | Suporte Exemplo | 02/2011 - 07/2021
+- Depurei falhas em C# e coordenei 5 profissionais de suporte.
+Técnica em manutenção e Desenvolvedora Web | Comercial Exemplo | 01/2010 - 01/2011
+Desenvolvedora Web | Web Exemplo | 01/2009 - 01/2010
+
+PROJETOS SELECIONADOS
+ALFA | Backend de licenciamento e pagamentos
+Implementei backend de trial, licenças, ativação de dispositivos e webhooks de pagamento, com
+auditoria e testes de integração.
+Tecnologias: Node.js, TypeScript, Express, PostgreSQL, Vercel.
+BETA | Hub de IA local
+Desenvolvi chat em streaming, histórico e métricas de tokens e latência.
+Tecnologias: React, TypeScript, Vite, Electron, Node.js.
+GAMA | Sistema de gestão financeira
+Desenvolvi módulos de vendas, compras, estoque e fluxo de caixa.
+Tecnologias: Node.js, Express, SQLite, Electron.
+DELTA | Automação de mensagens com IA
+Implementei gestão de conversas, respostas assistidas e painel administrativo.
+Tecnologias: Node.js, Electron.
+EPSILON | Renderização gráfica | github.com/maria-exemplo/epsilon
+Desenvolvi uma ferramenta de renderização gráfica utilizando WebGPU.
+Tecnologias: WebGPU.
+ZETA | Assistente de IA local
+Implementei interação por texto e voz, pesquisa web e testes de regressão.
+Tecnologias: Swift, SwiftUI, Python.
+Outros projetos (Um, Dois e Três): mariaexemplo.dev.
+FORMAÇÃO ACADÊMICA
+Inteligência Artificial e Machine Learning | Universidade Exemplo Digital | Cursando (previsão: 2028)
+CERTIFICAÇÕES E CURSOS
+React, TypeScript, Node.js e Next.js | Udemy
+Inglês para Negócios | Empresa Exemplo
+IDIOMAS
+Inglês: fluente | Espanhol: avançado

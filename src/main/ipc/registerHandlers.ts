@@ -102,6 +102,9 @@ export function registerIpcHandlers(deps: {
   ipcMain.handle(IPC_CHANNELS.PROFILE_PARSE_WITH_AI, () =>
     orchestrator.profileService.structureProfileWithAi()
   );
+  ipcMain.handle(IPC_CHANNELS.PROFILE_REPROCESS_RESUME, () =>
+    orchestrator.profileService.reprocessStoredResume()
+  );
 
   // Q&A Memory
   ipcMain.handle(IPC_CHANNELS.QA_LIST, () => repos.listQaMemory());
@@ -134,6 +137,7 @@ export function registerIpcHandlers(deps: {
     const { id, ...patch } = data;
     return groq.updateKeyMeta(id, patch);
   });
+  ipcMain.handle(IPC_CHANNELS.GROQ_SPLIT_ORGANIZATIONS, () => groq.splitSharedOrganizations());
   ipcMain.handle(IPC_CHANNELS.GROQ_VALIDATE_KEY, (_, rawId: unknown) =>
     groq.validateKey(IdSchema.parse(rawId))
   );

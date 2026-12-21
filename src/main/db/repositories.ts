@@ -193,6 +193,7 @@ export function createEmptyProfile(): ProfessionalProfile {
     education: [],
     languages: [{ language: 'Português', level: 'native' }],
     certifications: [],
+    projects: [],
     desiredRoles: [],
     desiredSalaryMin: null,
     desiredSalaryCurrency: 'BRL',
@@ -340,6 +341,29 @@ export class AppRepositories {
     return merged;
   }
 
+  /** Small internal key/value flags (one-time data upgrades, etc.). Never exposed to the renderer. */
+  getMetaFlag(key: string): string | null {
+    const row = this.db.get<{ value_json: string }>(
+      'SELECT value_json FROM app_settings WHERE key = ?',
+      [`meta:${key}`]
+    );
+    if (!row) return null;
+    try {
+      const parsed = JSON.parse(row.value_json);
+      return typeof parsed === 'string' ? parsed : JSON.stringify(parsed);
+    } catch {
+      return row.value_json;
+    }
+  }
+
+  setMetaFlag(key: string, value: string): void {
+    this.db.run(
+      `INSERT INTO app_settings (key, value_json, updated_at) VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+      [`meta:${key}`, JSON.stringify(value), this.nowProvider().toISOString()]
+    );
+  }
+
   // ---- PLATFORMS ----
   listPlatforms(): PlatformConfig[] {
     const rows = this.db.all<{ config_json: string; encrypted_token: string | null }>(
@@ -476,6 +500,24 @@ export class AppRepositories {
       [nextLabel, nextOrg, nextProj, nextOrgSource, nextPlanTier, nextAllowPaid ? 1 : 0, id]
     );
     return this.getGroqKeyById(id);
+  }
+
+  /** Re-attributes the usage history of a key to the organization it now belongs to. */
+  reassignGroqUsageOrg(keyId: string, orgGroup: string): void {
+    this.db.run('UPDATE groq_usage SET org_group = ? WHERE key_id = ?', [orgGroup, keyId]);
+  }
+
+  /**
+   * Drops persisted quota snapshots of an organization when no key belongs to it anymore
+   * (snapshots of a mixed/legacy group are not reliable for any single organization).
+   */
+  clearGroqQuotaSnapshots(orgGroup: string): void {
+    const stillUsed = this.db.get<{ n: number }>(
+      'SELECT COUNT(*) AS n FROM groq_keys WHERE org_group = ?',
+      [orgGroup]
+    );
+    if ((stillUsed?.n ?? 0) > 0) return;
+    this.db.run('DELETE FROM groq_quotas WHERE org_group = ?', [orgGroup]);
   }
 
   listGroqKeys(): GroqApiKeyRecord[] {

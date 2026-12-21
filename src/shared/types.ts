@@ -40,6 +40,47 @@ export interface LanguageItem {
   level: 'basic' | 'intermediate' | 'advanced' | 'fluent' | 'native';
 }
 
+export interface ProjectItem {
+  id: string;
+  name: string;
+  subtitle: string;
+  description: string;
+  technologies: string[];
+  url: string;
+}
+
+export type ResumeSectionId =
+  | 'experiences'
+  | 'education'
+  | 'projects'
+  | 'languages'
+  | 'certifications'
+  | 'skills';
+
+/** Per-section outcome of a resume import / reprocessing (shown to the user). */
+export interface ResumeSectionReport {
+  section: ResumeSectionId;
+  label: string;
+  /** Items detected in the resume text for this section. */
+  foundInResume: number;
+  /** Items present in the profile for this section before the import. */
+  before: number;
+  /** Items present in the profile for this section after the import. */
+  after: number;
+  /** Items recovered by the deterministic parser after the AI omitted them. */
+  recoveredByParser: number;
+  complete: boolean;
+  note: string | null;
+}
+
+export interface ResumeImportReport {
+  sections: ResumeSectionReport[];
+  usedAi: boolean;
+  modelUsed: string | null;
+  aiErrors: string[];
+  incompleteSections: string[];
+}
+
 export interface ProfessionalProfile {
   id: string;
   fullName: string;
@@ -58,6 +99,7 @@ export interface ProfessionalProfile {
   education: EducationItem[];
   languages: LanguageItem[];
   certifications: string[];
+  projects: ProjectItem[];
   // Preferences & criteria
   desiredRoles: string[];
   desiredSalaryMin: number | null;

@@ -1027,9 +1027,11 @@ describe('GroqManager — quotas (TPM/TPD/RPM/RPD/ITPM/OTPM), 12-key batch, smar
     expect(batch.results[0].key?.projectGroup).toBe('proj_detected_1');
     expect(batch.results[0].key?.orgSource).toBe('auto');
 
-    // Keys without API org header MUST remain conservatively grouped in 'default' (NOT assumed independent!)
-    expect(batch.results[1].key?.orgGroup).toBe('default');
-    expect(batch.results[2].key?.orgGroup).toBe('default');
+    // Keys without API org header get their OWN independent organization (each key = distinct account),
+    // never a shared 'default' bucket.
+    expect(batch.results[1].key?.orgGroup).toBe('org-no-header-key-1');
+    expect(batch.results[2].key?.orgGroup).toBe('org-no-header-key-2');
+    expect(batch.results[1].key?.orgSource).toBe('auto');
 
     // Explicit manual grouping is preserved even on re-validation
     const manualKey = batch.results[0].key!;
